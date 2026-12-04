@@ -111,7 +111,12 @@ const vscode = {
   },
   window: {},
   env: {},
-  commands: {},
+  commands: {
+    calls: [],
+    async executeCommand(...args) {
+      vscode.commands.calls.push(args);
+    },
+  },
 };
 
 async function loadModule() {
@@ -297,6 +302,20 @@ test("extension host", async (t) => {
     await waitFor(() => loads().length === 7, 1000, "reload after replace");
     assert.equal(posted.filter((m) => m.type === "fileDeleted").length, 0);
     ack();
+  });
+
+  await t.test("history message sets the context keys of Go Back and Go Forward", () => {
+    vscode.commands.calls.length = 0;
+    panel.receive({ type: "history", canGoBack: true, canGoForward: false });
+    assert.deepEqual(vscode.commands.calls, [
+      ["setContext", "pdfLive.canNavigateBack", true],
+      ["setContext", "pdfLive.canNavigateForward", false],
+    ]);
+  });
+
+  await t.test("the Go Back command posts a navigate message", () => {
+    provider.activePreview.navigate("back");
+    assert.deepEqual(posted.at(-1), { type: "navigate", direction: "back" });
   });
 
   await t.test("delete -> fileDeleted message", async () => {

@@ -1,5 +1,6 @@
 import { AnnotationMode, type PDFDocumentLoadingTask, type PDFDocumentProxy } from "./pdfjs";
 import { EventBus, LinkTarget, PDFFindController, PDFLinkService, PDFViewer, RenderingStates } from "pdfjs-dist/web/pdf_viewer.mjs";
+import type { NavigationHistory } from "./history";
 
 /** A position in the document, as pdf.js reports it in "updateviewarea". */
 export interface ViewLocation {
@@ -47,6 +48,7 @@ export class DocView {
     readonly pdfDocument: PDFDocumentProxy,
     initialTarget: ViewTarget,
     staging: boolean,
+    history: NavigationHistory,
   ) {
     this.container = document.createElement("div");
     this.container.className = "pr-viewer-container";
@@ -78,6 +80,8 @@ export class DocView {
       imageResourcesPath,
     });
     this.linkService.setViewer(this.viewer);
+    // PDFLinkService records the position before each jump in the history.
+    this.linkService.setHistory(history);
 
     this.eventBus.on("updateviewarea", (event: { location: ViewLocation }) => {
       const { pageNumber, left, top } = event.location;

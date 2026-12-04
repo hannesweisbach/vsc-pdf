@@ -47,6 +47,18 @@
         "command": "pdfLive.toggleSidebar",
         "title": "Toggle Table of Contents",
         "category": "PDF Live"
+      },
+      {
+        "command": "pdfLive.navigateBack",
+        "title": "Go Back",
+        "category": "PDF Live",
+        "icon": "$(arrow-left)"
+      },
+      {
+        "command": "pdfLive.navigateForward",
+        "title": "Go Forward",
+        "category": "PDF Live",
+        "icon": "$(arrow-right)"
       }
     ],
     "menus": {
@@ -58,9 +70,45 @@
         {
           "command": "pdfLive.toggleSidebar",
           "when": "activeCustomEditorId == pdfLive.viewer"
+        },
+        {
+          "command": "pdfLive.navigateBack",
+          "when": "activeCustomEditorId == pdfLive.viewer"
+        },
+        {
+          "command": "pdfLive.navigateForward",
+          "when": "activeCustomEditorId == pdfLive.viewer"
         }
       ]
     },
+    "keybindings": [
+      {
+        "command": "pdfLive.navigateBack",
+        "key": "alt+left",
+        "mac": "ctrl+-",
+        "when": "activeCustomEditorId == pdfLive.viewer && pdfLive.canNavigateBack"
+      },
+      {
+        "command": "pdfLive.navigateForward",
+        "key": "alt+right",
+        "mac": "ctrl+shift+-",
+        "when": "activeCustomEditorId == pdfLive.viewer && pdfLive.canNavigateForward"
+      },
+      {
+        "command": "pdfLive.navigateBack",
+        "key": "ctrl+alt+-",
+        "win": "alt+left",
+        "mac": "ctrl+-",
+        "when": "activeCustomEditorId == pdfLive.viewer && pdfLive.canNavigateBack"
+      },
+      {
+        "command": "pdfLive.navigateForward",
+        "key": "ctrl+shift+-",
+        "win": "alt+right",
+        "mac": "ctrl+shift+-",
+        "when": "activeCustomEditorId == pdfLive.viewer && pdfLive.canNavigateForward"
+      }
+    ],
     "configuration": {
       "title": "PDF Live",
       "properties": {

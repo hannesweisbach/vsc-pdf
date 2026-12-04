@@ -77,11 +77,17 @@ body {
   flex: none;
 }
 
-.pr-icon-button:hover {
+.pr-icon-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+  background: transparent;
+}
+
+.pr-icon-button:not(:disabled):hover {
   background: var(--vscode-toolbar-hoverBackground, rgb(90 93 94 / 0.31));
 }
 
-.pr-icon-button:active {
+.pr-icon-button:not(:disabled):active {
   background: var(--vscode-toolbar-activeBackground, rgb(99 102 103 / 0.31));
 }
 

@@ -14,6 +14,20 @@ section in view, page navigation, zoom (toolbar, Ctrl + mouse wheel), find
 (Ctrl+F, Enter, Shift+Enter), links in the PDF, password-protected files, a
 resizable sidebar.
 
+## Back and Forward
+
+Before a jump to a link target in the PDF, to a TOC entry or to a typed page
+number, the viewer records the current position. To return to it, use one of:
+
+- the arrow buttons in the toolbar,
+- the Back and Forward buttons of the mouse,
+- Alt+Left and Alt+Right (macOS: Ctrl+- and Ctrl+Shift+-). On Linux, VS Code's
+  own keys for Go Back and Go Forward (Ctrl+Alt+- and Ctrl+Shift+-) also work.
+
+The keys apply to the PDF only while it has a position to return to. Otherwise
+they run the VS Code commands Go Back and Go Forward. The history stays when
+the PDF is reloaded.
+
 ## Install
 
 ```sh
@@ -40,7 +54,7 @@ tab menu.
 | `pdfLive.reloadDelay` | `300` | Time in ms without further file change events before the reload starts. |
 
 Commands: **PDF Live: Reload Document**, **PDF Live: Toggle Table of
-Contents**.
+Contents**, **PDF Live: Go Back**, **PDF Live: Go Forward**.
 
 ## How the reload works
 
@@ -99,6 +113,7 @@ Source layout:
 | `webview/main.ts` | Loading, view swap on reload, toolbar, find, sidebar |
 | `webview/docView.ts` | One pdf.js viewer for one loaded document |
 | `webview/outline.ts` | TOC tree |
+| `webview/history.ts` | Positions for Back and Forward |
 
 The webview uses the legacy build of pdf.js. The modern build calls JavaScript
 functions that older Electron versions of VS Code do not have.
