@@ -1,14 +1,21 @@
 name: Build and publish
 
-# build:        every push to main, every pull request, every tag v*.
-#               Runs the tests and stores the VSIX as an artifact of the run.
-# publish:      tags v* only. Publishes the VSIX of the build job to Open VSX.
-# verify-token: manual start only (Actions -> Build and publish -> Run workflow).
-#               Checks that the secret OVSX_PAT can publish to the namespace,
-#               without publishing anything.
+# build:   every push to main, every pull request, every tag v*, and a manual
+#          start (Actions -> Build and publish -> Run workflow).
+#          Runs the tests and stores the VSIX as an artifact of the run.
+# publish: tags v* only. Publishes the VSIX of the build job to Open VSX.
+#          A tag with "rc" in its name (for example v0.1.0rc1) is a release
+#          candidate: only the build job runs, and nothing is published.
 #
-# The jobs that read the secret OVSX_PAT do not use the npm cache, so that a
-# cache entry written by another run cannot change the code that they run.
+# Open VSX accepts this workflow as a trusted publisher: the publish job gets
+# an OIDC token from GitHub and ovsx exchanges it for a publishing token that
+# is valid for a few minutes. No stored token is necessary. Open VSX registers
+# a trusted publisher only for an extension that is already published, so the
+# first release uses the secret OVSX_PAT. While OVSX_PAT is set, ovsx uses it.
+# Delete the secret after the first release. See README.md, "GitHub Actions".
+#
+# The publish job can publish, so it does not use the npm cache: a cache entry
+# written by another run cannot change the code that it runs.
 
 on:
   push:
@@ -50,9 +57,15 @@ jobs:
           if-no-files-found: ignore
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'rc')
     needs: build
     runs-on: ubuntu-latest
+    # The trusted publisher on open-vsx.org names this environment. A deployment
+    # rule of the environment allows only the tags v*.
+    environment: open-vsx
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -69,21 +82,9 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: vsix
+      # If OVSX_PAT is empty, ovsx uses trusted publishing. If ovsx cannot get
+      # an OIDC token, --trusted-publishing makes the step fail.
       - name: Publish to Open VSX
-        run: npx ovsx publish --packagePath *.vsix -p "$OVSX_PAT"
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-
-  verify-token:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - run: npm ci
-      - name: Verify the Open VSX token
-        run: npx ovsx verify-pat "$(node -p "require('./package.json').publisher")" -p "$OVSX_PAT"
+        run: npx ovsx publish --packagePath *.vsix --trusted-publishing
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
