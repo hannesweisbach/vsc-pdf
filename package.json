@@ -1,0 +1,109 @@
+{
+  "name": "pdf-live",
+  "displayName": "PDF Live",
+  "description": "PDF viewer based on pdf.js. Shows the table of contents in a sidebar. Reloads the PDF when the file changes and restores the page, zoom and expanded TOC entries.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hannesweisbach/vsc-pdf.git"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "pdf",
+    "viewer",
+    "latex",
+    "toc",
+    "outline"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "pdfLive.viewer",
+        "displayName": "PDF Live",
+        "selector": [
+          {
+            "filenamePattern": "*.pdf"
+          }
+        ],
+        "priority": "default"
+      }
+    ],
+    "commands": [
+      {
+        "command": "pdfLive.reload",
+        "title": "Reload Document",
+        "category": "PDF Live"
+      },
+      {
+        "command": "pdfLive.toggleSidebar",
+        "title": "Toggle Table of Contents",
+        "category": "PDF Live"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "pdfLive.reload",
+          "when": "activeCustomEditorId == pdfLive.viewer"
+        },
+        {
+          "command": "pdfLive.toggleSidebar",
+          "when": "activeCustomEditorId == pdfLive.viewer"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "PDF Live",
+      "properties": {
+        "pdfLive.defaultZoom": {
+          "type": "string",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "page-width",
+            "page-fit",
+            "page-actual"
+          ],
+          "enumDescriptions": [
+            "Fit the page width, up to 125 %.",
+            "Fit the page width.",
+            "Fit the whole page.",
+            "100 %."
+          ],
+          "description": "Zoom level for a PDF that is opened for the first time. A reload keeps the current zoom."
+        },
+        "pdfLive.reloadDelay": {
+          "type": "number",
+          "default": 300,
+          "minimum": 0,
+          "description": "Time in milliseconds without further file change events before the document is reloaded."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p webview",
+    "test": "npm run build && node --test test/extension.test.mjs test/webview.test.mjs",
+    "fixtures": "./test/make-fixtures.sh",
+    "package": "npm run typecheck && npm run build -- --production && vsce package --no-dependencies --skip-license"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/vscode": "~1.100.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "pdfjs-dist": "6.5.438",
+    "playwright-core": "^1.65.2",
+    "typescript": "^7.0.2"
+  }
+}

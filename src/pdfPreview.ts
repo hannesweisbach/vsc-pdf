@@ -1,0 +1,301 @@
+import { createHash, randomBytes } from "node:crypto";
+import * as vscode from "vscode";
+import type { PdfDocument } from "./pdfDocument";
+import { buildWebviewHtml } from "./webviewHtml";
+
+/** Why the extension sends the file to the webview. */
+type LoadReason = "initial" | "change" | "manual" | "retry";
+
+/** Messages from the webview, see webview/main.ts. */
+type WebviewMessage =
+  | { type: "ready" }
+  | { type: "loaded"; id: number }
+  | { type: "loadFailed"; id: number; message: string; passwordCancelled: boolean }
+  | { type: "passwordRequest"; incorrect: boolean }
+  | { type: "openExternal"; url: string };
+
+/** Time between two checks of a file that does not end with %%EOF yet. */
+const INCOMPLETE_RETRY_MS = 250;
+/** Number of checks before an incomplete file is loaded anyway (5 s). */
+const INCOMPLETE_RETRY_MAX = 20;
+/** Time between two attempts after pdf.js could not parse the file. */
+const FAILED_RETRY_MS = 1000;
+const FAILED_RETRY_MAX = 3;
+/**
+ * Interval of the stat check while the panel is visible. It backs up the file
+ * watcher, which can fail without an error, for example when the system limit
+ * of inotify instances is reached or on some network file systems.
+ */
+const POLL_MS = 1000;
+
+/**
+ * Connects one webview panel to one PdfDocument: reads the file, sends the
+ * bytes to the webview and sends them again when the file changes.
+ */
+export class PdfPreview {
+  private readonly disposables: vscode.Disposable[] = [];
+  private disposed = false;
+  private ready = false;
+
+  /** A change arrived while the panel was hidden. */
+  private reloadPending = false;
+
+  private reading = false;
+  private readAgain: LoadReason | undefined;
+
+  private loadId = 0;
+  /** The last content sent to the webview. */
+  private sent: { id: number; hash: string } | undefined;
+  /** Stat of the last file content that was read, sent or not. */
+  private seen: { mtime: number; size: number } | undefined;
+  /** Last stat that the poll reported as a change. */
+  private polled: { mtime: number; size: number } | undefined;
+  private pollTimer: ReturnType<typeof setInterval> | undefined;
+
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private incompleteChecks = 0;
+  private failedLoads = 0;
+
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly document: PdfDocument,
+    private readonly panel: vscode.WebviewPanel,
+  ) {
+    const webviewRoot = vscode.Uri.joinPath(extensionUri, "dist", "webview");
+    panel.webview.options = { enableScripts: true, localResourceRoots: [webviewRoot] };
+    panel.webview.html = this.getHtml(webviewRoot);
+    this.updatePolling();
+
+    this.disposables.push(
+      panel.webview.onDidReceiveMessage((message: WebviewMessage) => void this.onMessage(message)),
+      document.onDidChange(() => {
+        this.incompleteChecks = 0;
+        this.failedLoads = 0;
+        void this.load("change");
+      }),
+      document.onDidDelete(() => this.post({ type: "fileDeleted" })),
+      panel.onDidChangeViewState(() => {
+        this.updatePolling();
+        if (panel.visible) {
+          void this.onVisible();
+        }
+      }),
+      panel.onDidDispose(() => this.dispose()),
+    );
+  }
+
+  reload(): void {
+    this.incompleteChecks = 0;
+    this.failedLoads = 0;
+    void this.load("manual");
+  }
+
+  toggleSidebar(): void {
+    this.post({ type: "toggleSidebar" });
+  }
+
+  private dispose(): void {
+    this.disposed = true;
+    clearTimeout(this.retryTimer);
+    this.updatePolling();
+    for (const d of this.disposables) {
+      d.dispose();
+    }
+  }
+
+  private post(message: unknown): void {
+    if (!this.disposed) {
+      void this.panel.webview.postMessage(message);
+    }
+  }
+
+  private async onMessage(message: WebviewMessage): Promise<void> {
+    switch (message.type) {
+      case "ready":
+        this.ready = true;
+        await this.load("initial");
+        break;
+      case "loaded":
+        if (message.id === this.sent?.id) {
+          this.failedLoads = 0;
+        }
+        break;
+      case "loadFailed":
+        if (message.passwordCancelled || !this.sent || message.id !== this.sent.id) {
+          break;
+        }
+        if (this.failedLoads < FAILED_RETRY_MAX) {
+          this.failedLoads++;
+          this.scheduleRetry(FAILED_RETRY_MS);
+        }
+        break;
+      case "passwordRequest": {
+        const password = await vscode.window.showInputBox({
+          title: this.fileName(),
+          prompt: message.incorrect ? "Incorrect password. Enter the password of this PDF." : "Enter the password of this PDF.",
+          password: true,
+          ignoreFocusOut: true,
+        });
+        this.post({ type: "password", password: password ?? null });
+        break;
+      }
+      case "openExternal": {
+        let uri: vscode.Uri;
+        try {
+          uri = vscode.Uri.parse(message.url, true);
+        } catch {
+          break; // Not a valid URI.
+        }
+        if (["http", "https", "mailto"].includes(uri.scheme)) {
+          await vscode.env.openExternal(uri);
+        }
+        break;
+      }
+    }
+  }
+
+  /** Does a reload that was held back while the panel was hidden. */
+  private async onVisible(): Promise<void> {
+    if (this.reloadPending) {
+      await this.load("change");
+    } else {
+      await this.poll();
+    }
+  }
+
+  private updatePolling(): void {
+    const poll = this.panel.visible && !this.disposed;
+    if (poll && !this.pollTimer) {
+      this.pollTimer = setInterval(() => void this.poll(), POLL_MS);
+    } else if (!poll && this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  /**
+   * Compares the file stat with the last content read. A difference goes to
+   * PdfDocument like a watcher event, so both paths share one delay.
+   */
+  private async poll(): Promise<void> {
+    if (!this.seen || this.reading || this.disposed) {
+      return;
+    }
+    let stat: vscode.FileStat;
+    try {
+      stat = await vscode.workspace.fs.stat(this.document.uri);
+    } catch {
+      return; // Deleted: the watcher or the next read reports it.
+    }
+    const changed = stat.mtime !== this.seen.mtime || stat.size !== this.seen.size;
+    const reported = stat.mtime === this.polled?.mtime && stat.size === this.polled?.size;
+    if (changed && !reported) {
+      this.polled = { mtime: stat.mtime, size: stat.size };
+      this.document.checkForChange();
+    }
+  }
+
+  private scheduleRetry(delay: number): void {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => void this.load("retry"), delay);
+  }
+
+  private async load(reason: LoadReason): Promise<void> {
+    if (!this.ready || this.disposed) {
+      return;
+    }
+    if (reason !== "initial" && reason !== "manual" && !this.panel.visible) {
+      // A hidden webview does not render (no animation frames), so the reload
+      // is done when the panel becomes visible again.
+      this.reloadPending = true;
+      return;
+    }
+    if (this.reading) {
+      this.readAgain = reason;
+      return;
+    }
+    this.reading = true;
+    this.reloadPending = false;
+    clearTimeout(this.retryTimer);
+    try {
+      await this.readAndSend(reason);
+    } finally {
+      this.reading = false;
+    }
+    const again = this.readAgain;
+    this.readAgain = undefined;
+    if (again) {
+      await this.load(again);
+    }
+  }
+
+  private async readAndSend(reason: LoadReason): Promise<void> {
+    let stat: vscode.FileStat;
+    let data: Uint8Array;
+    try {
+      stat = await vscode.workspace.fs.stat(this.document.uri);
+      data = await vscode.workspace.fs.readFile(this.document.uri);
+    } catch (error) {
+      if (error instanceof vscode.FileSystemError && error.code === "FileNotFound") {
+        this.post({ type: "fileDeleted" });
+      } else {
+        this.post({ type: "error", message: `Cannot read ${this.fileName()}: ${String(error)}` });
+      }
+      return;
+    }
+    if (this.disposed) {
+      return;
+    }
+    this.seen = { mtime: stat.mtime, size: stat.size };
+
+    // pdfTeX and other tools write the file in several steps. A file without
+    // the %%EOF marker at the end is most likely incomplete. Loading it would
+    // show a truncated document, so wait for the next write first.
+    if (reason !== "initial" && reason !== "manual" && !endsWithEof(data)) {
+      if (this.incompleteChecks < INCOMPLETE_RETRY_MAX) {
+        this.incompleteChecks++;
+        this.scheduleRetry(INCOMPLETE_RETRY_MS);
+        return;
+      }
+    }
+    this.incompleteChecks = 0;
+
+    const hash = createHash("sha1").update(data).digest("hex");
+    if (reason === "change" && hash === this.sent?.hash) {
+      // Same bytes as the document on screen or on its way there. A failed
+      // load is sent again with reason "retry", not "change".
+      return;
+    }
+
+    const id = ++this.loadId;
+    this.sent = { id, hash };
+    // Copy into a new buffer: a Node Buffer can be a view into a larger pool.
+    this.post({ type: "load", id, data: new Uint8Array(data), reload: reason !== "initial" });
+  }
+
+  private fileName(): string {
+    const path = this.document.uri.path;
+    return path.slice(path.lastIndexOf("/") + 1);
+  }
+
+  private getHtml(webviewRoot: vscode.Uri): string {
+    const webview = this.panel.webview;
+    const asset = (path: string) => webview.asWebviewUri(vscode.Uri.joinPath(webviewRoot, path)).toString();
+    const nonce = randomBytes(16).toString("hex");
+    const settings = vscode.workspace.getConfiguration("pdfLive");
+
+    return buildWebviewHtml({
+      cspSource: webview.cspSource,
+      asset,
+      nonce,
+      title: this.fileName(),
+      defaultZoom: settings.get<string>("defaultZoom", "auto"),
+    });
+  }
+}
+
+/** True if "%%EOF" occurs in the last 1024 bytes of the file. */
+function endsWithEof(data: Uint8Array): boolean {
+  const tail = Buffer.from(data.buffer, data.byteOffset, data.byteLength).subarray(Math.max(0, data.byteLength - 1024));
+  return tail.includes("%%EOF", 0, "latin1");
+}

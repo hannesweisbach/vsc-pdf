@@ -1,0 +1,399 @@
+// Browser test of the webview: loads the real webview page in Chrome, sends
+// "load" messages like the extension does, and checks the reload behaviour.
+//
+//   npm run build && ./test/make-fixtures.sh
+//   CHROME_PATH=/path/to/chrome npm test
+//
+// The page and its resources are served from two origins, as in VS Code,
+// where the webview and the webview resources have different origins.
+
+import * as esbuild from "esbuild";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { createServer } from "node:http";
+import { homedir } from "node:os";
+import { dirname, extname, join, normalize } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const webviewDir = join(root, "dist", "webview");
+const fixtures = join(root, "test", "fixtures");
+
+const MIME = {
+  ".js": "text/javascript",
+  ".mjs": "text/javascript",
+  ".css": "text/css",
+  ".wasm": "application/wasm",
+  ".svg": "image/svg+xml",
+  ".gif": "image/gif",
+  ".html": "text/html",
+};
+
+function findChrome() {
+  if (process.env.CHROME_PATH) {
+    return process.env.CHROME_PATH;
+  }
+  const base = join(homedir(), ".cache", "puppeteer", "chrome");
+  if (existsSync(base)) {
+    for (const version of readdirSync(base).sort().reverse()) {
+      const candidate = join(base, version, "chrome-linux64", "chrome");
+      if (existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  throw new Error("Set CHROME_PATH to a Chrome or Chromium binary.");
+}
+
+function listen(handler) {
+  return new Promise((resolve) => {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+async function buildHtml(resourceOrigin) {
+  const result = await esbuild.build({
+    entryPoints: [join(root, "src", "webviewHtml.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    write: false,
+  });
+  const source = result.outputFiles[0].text;
+  const { buildWebviewHtml } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+  const nonce = "testnonce";
+  // Stand-in for the VS Code webview API. The state survives a page reload,
+  // as the state of a VS Code webview survives a window reload.
+  const mock = `<script nonce="${nonce}">
+    window.__posted = [];
+    window.__state = JSON.parse(sessionStorage.getItem("__state") || "null");
+    window.acquireVsCodeApi = () => ({
+      postMessage: (m) => window.__posted.push(m),
+      getState: () => window.__state,
+      setState: (s) => { window.__state = s; sessionStorage.setItem("__state", JSON.stringify(s)); },
+    });
+  </script>
+  <style>
+    html {
+      --vscode-font-family: system-ui, sans-serif; --vscode-font-size: 13px; --vscode-foreground: #cccccc;
+      --vscode-editor-background: #1f1f1f; --vscode-sideBar-background: #181818; --vscode-sideBar-border: #2b2b2b;
+      --vscode-editorGroupHeader-tabsBackground: #181818; --vscode-editorGroupHeader-tabsBorder: #2b2b2b;
+      --vscode-input-background: #313131; --vscode-input-foreground: #cccccc; --vscode-input-border: #3c3c3c;
+      --vscode-dropdown-background: #313131; --vscode-dropdown-foreground: #cccccc; --vscode-dropdown-border: #3c3c3c;
+      --vscode-focusBorder: #0078d4; --vscode-icon-foreground: #cccccc; --vscode-descriptionForeground: #9d9d9d;
+      --vscode-list-hoverBackground: #2a2d2e; --vscode-list-activeSelectionBackground: #04395e;
+      --vscode-list-inactiveSelectionBackground: #37373d; --vscode-inputOption-activeBackground: rgba(36, 137, 219, 0.51);
+      --vscode-inputOption-activeBorder: #2488db; --vscode-sideBarSectionHeader-foreground: #cccccc;
+    }
+  </style>
+  <script nonce="${nonce}">document.addEventListener("DOMContentLoaded", () => document.body.classList.add("vscode-dark"));</script>`;
+  return buildWebviewHtml({
+    cspSource: resourceOrigin,
+    asset: (path) => `${resourceOrigin}/${path}`,
+    nonce,
+    title: "test.pdf",
+    defaultZoom: "auto",
+    headExtra: mock,
+  });
+}
+
+test("webview", async (t) => {
+  assert.ok(existsSync(join(webviewDir, "main.js")), "run `npm run build` first");
+  assert.ok(existsSync(join(fixtures, "doc-a.pdf")), "run ./test/make-fixtures.sh first");
+
+  const resources = await listen((req, res) => {
+    const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname)).replace(/^(\.\.[/\\])+/, "");
+    const file = join(webviewDir, path);
+    if (!file.startsWith(webviewDir) || !existsSync(file)) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": MIME[extname(file)] ?? "application/octet-stream",
+      "Access-Control-Allow-Origin": "*",
+    });
+    res.end(readFileSync(file));
+  });
+  const resourceOrigin = `http://127.0.0.1:${resources.address().port}`;
+  const html = await buildHtml(resourceOrigin);
+  // "localhost" and "127.0.0.1" are different origins.
+  const pages = await listen((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(html);
+  });
+  const pageUrl = `http://localhost:${pages.address().port}/`;
+
+  const browser = await chromium.launch({ executablePath: findChrome(), headless: true });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const problems = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error" || /Content Security Policy/i.test(msg.text())) {
+      problems.push(`console.${msg.type()}: ${msg.text()}`);
+    }
+  });
+  page.on("pageerror", (error) => problems.push(`pageerror: ${error.message}`));
+  t.after(async () => {
+    await browser.close();
+    resources.close();
+    pages.close();
+  });
+
+  let nextId = 1;
+  async function load(bytes, reload) {
+    const id = nextId++;
+    await page.evaluate(
+      ({ b64, id, reload }) => {
+        const binary = atob(b64);
+        const data = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          data[i] = binary.charCodeAt(i);
+        }
+        window.postMessage({ type: "load", id, data, reload }, "*");
+      },
+      { b64: Buffer.from(bytes).toString("base64"), id, reload },
+    );
+    await page.waitForFunction(
+      (id) => window.__posted.some((m) => (m.type === "loaded" || m.type === "loadFailed") && m.id === id),
+      id,
+      { timeout: 15000 },
+    );
+    return page.evaluate((id) => window.__posted.find((m) => m.id === id), id);
+  }
+  const pdfA = readFileSync(join(fixtures, "doc-a.pdf"));
+  const pdfB = readFileSync(join(fixtures, "doc-b.pdf"));
+
+  /** State of the visible view and the TOC. */
+  const snapshot = () =>
+    page.evaluate(() => {
+      const visible = document.querySelectorAll(".pr-viewer-container:not(.pr-staging)");
+      const container = visible[0];
+      const expanded = [...document.querySelectorAll('.pr-toc-item[aria-expanded="true"]')].map(
+        (e) => e.querySelector(".pr-toc-label").textContent,
+      );
+      return {
+        visibleContainers: visible.length,
+        containers: document.querySelectorAll(".pr-viewer-container").length,
+        scrollTop: container?.scrollTop,
+        page: document.getElementById("pr-page").value,
+        pageCount: document.getElementById("pr-page-count").textContent,
+        scale: document.getElementById("pr-scale").value,
+        expanded,
+        tocScrollTop: document.getElementById("pr-outline").scrollTop,
+        sidebarHidden: document.body.classList.contains("pr-sidebar-hidden"),
+        current: document.querySelector(".pr-toc-row.pr-current .pr-toc-label")?.textContent ?? null,
+      };
+    });
+
+  const settle = (ms = 400) => page.waitForTimeout(ms);
+  const clickTwisty = (title) =>
+    page
+      .locator(".pr-toc-row", { has: page.locator(".pr-toc-label", { hasText: new RegExp(`^${title}$`) }) })
+      .locator(".pr-twisty")
+      .click();
+  const clickLabel = (title) => page.locator(".pr-toc-label", { hasText: new RegExp(`^${title}$`) }).click();
+
+  /**
+   * Counts animation frames during a reload in which the visible container
+   * shows no rendered page (a "blank flash").
+   */
+  async function watchFrames() {
+    await page.evaluate(() => {
+      window.__frames = { total: 0, blank: 0 };
+      window.__watch = true;
+      const tick = () => {
+        if (!window.__watch) {
+          return;
+        }
+        const containers = document.querySelectorAll(".pr-viewer-container:not(.pr-staging)");
+        window.__frames.total++;
+        const container = containers[0];
+        let rendered = false;
+        if (container) {
+          const box = container.getBoundingClientRect();
+          for (const pageDiv of container.querySelectorAll(".page")) {
+            const r = pageDiv.getBoundingClientRect();
+            if (r.bottom > box.top && r.top < box.bottom && pageDiv.querySelector("canvas")) {
+              rendered = true;
+              break;
+            }
+          }
+        }
+        if (containers.length !== 1 || !rendered) {
+          window.__frames.blank++;
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+    return async () => page.evaluate(() => ((window.__watch = false), window.__frames));
+  }
+
+  await page.goto(pageUrl);
+
+  await t.test("initial load shows the TOC in the sidebar", async () => {
+    const result = await load(pdfA, false);
+    assert.equal(result.type, "loaded");
+    await page.waitForFunction(() => document.querySelector(".pr-toc-page")?.textContent !== "");
+    const s = await snapshot();
+    assert.equal(s.sidebarHidden, false);
+    assert.equal(s.pageCount, "/ 20");
+    const roots = await page.$$eval("#pr-outline > .pr-toc-item > .pr-toc-row .pr-toc-label", (e) => e.map((x) => x.textContent));
+    assert.deepEqual(roots, ["Chapter 1", "Chapter 2", "Chapter 3", "Chapter 4", "Chapter 5", "Chapter 6"]);
+    assert.deepEqual(s.expanded, [], "bookmarksopen=false: chapters start collapsed");
+  });
+
+  let before;
+  await t.test("expand TOC items, navigate, change zoom", async () => {
+    await clickTwisty("Chapter 2");
+    await clickTwisty("Chapter 3");
+    await clickTwisty("Section 3.2");
+    await page.selectOption("#pr-scale", "page-width");
+    await settle();
+    await clickLabel("Section 3.2");
+    await settle();
+    // Scroll a bit further, so the position is not at a destination.
+    await page.evaluate(() => document.querySelector(".pr-viewer-container:not(.pr-staging)").scrollBy(0, 137));
+    await settle(600);
+    before = await snapshot();
+    assert.deepEqual(before.expanded, ["Chapter 2", "Chapter 3", "Section 3.2"]);
+    assert.equal(before.scale, "page-width");
+    assert.ok(Number(before.page) > 1);
+    assert.equal(before.current, "Section 3.2");
+  });
+
+  await t.test("reload with the same file keeps page, scroll position, zoom and TOC", async () => {
+    const stop = await watchFrames();
+    const result = await load(pdfA, true);
+    await settle();
+    const frames = await stop();
+    assert.equal(result.type, "loaded");
+    const after = await snapshot();
+    assert.equal(after.page, before.page);
+    assert.ok(Math.abs(after.scrollTop - before.scrollTop) <= 1, `scrollTop ${before.scrollTop} -> ${after.scrollTop}`);
+    assert.equal(after.scale, "page-width");
+    assert.deepEqual(after.expanded, before.expanded);
+    assert.equal(after.tocScrollTop, before.tocScrollTop);
+    assert.equal(after.containers, 1, "old view destroyed");
+    assert.equal(frames.blank, 0, `${frames.blank} of ${frames.total} frames without a rendered page`);
+  });
+
+  await t.test("reload with changed content keeps page and expanded TOC items", async () => {
+    const stop = await watchFrames();
+    const result = await load(pdfB, true);
+    await settle();
+    const frames = await stop();
+    assert.equal(result.type, "loaded");
+    const after = await snapshot();
+    assert.equal(after.page, before.page);
+    assert.deepEqual(after.expanded, before.expanded);
+    assert.equal(after.scale, "page-width");
+    assert.equal(frames.blank, 0, `${frames.blank} of ${frames.total} frames without a rendered page`);
+    assert.equal(await page.locator(".pr-toc-label", { hasText: "Added Section 4.4" }).count(), 1);
+  });
+
+  await t.test("a truncated intermediate file does not lose the position", async () => {
+    await load(pdfA, true);
+    await settle();
+    const reference = await snapshot();
+    // pdf.js can open a truncated file and show fewer pages.
+    const truncated = await load(pdfA.subarray(0, Math.floor(pdfA.length * 0.3)), true);
+    await settle();
+    const during = await snapshot();
+    const final = await load(pdfA, true);
+    await settle();
+    const after = await snapshot();
+    assert.equal(final.type, "loaded");
+    assert.equal(after.page, reference.page, `truncated load: ${truncated.type}, page during: ${during.page}`);
+    assert.ok(Math.abs(after.scrollTop - reference.scrollTop) <= 1);
+    assert.deepEqual(after.expanded, reference.expanded);
+  });
+
+  await t.test("a broken file keeps the previous document on screen", async () => {
+    const reference = await snapshot();
+    const result = await load(Buffer.from("not a pdf"), true);
+    assert.equal(result.type, "loadFailed");
+    const after = await snapshot();
+    assert.equal(after.page, reference.page);
+    assert.equal(after.visibleContainers, 1);
+    assert.equal(await page.isVisible("#pr-message"), true);
+  });
+
+  await t.test("user scrolling after a reload is kept by the next reload", async () => {
+    await page.evaluate(() => document.querySelector(".pr-viewer-container:not(.pr-staging)").scrollBy(0, 2500));
+    // pdf.js clears the pinned position only for user input events.
+    await page.mouse.move(800, 400);
+    await page.mouse.wheel(0, 120);
+    await settle(600);
+    const reference = await snapshot();
+    await load(pdfA, true);
+    await settle();
+    const after = await snapshot();
+    assert.equal(after.page, reference.page);
+    assert.ok(Math.abs(after.scrollTop - reference.scrollTop) <= 1);
+  });
+
+  await t.test("reload keeps the scroll position of a long TOC", async () => {
+    await page.click("#pr-expand-all");
+    // Scroll the TOC to the end, away from the current entry.
+    await page.evaluate(() => {
+      const outline = document.getElementById("pr-outline");
+      outline.scrollTop = outline.scrollHeight;
+    });
+    await settle();
+    const reference = await snapshot();
+    assert.ok(reference.tocScrollTop > 100, `TOC must be scrollable, scrollTop ${reference.tocScrollTop}`);
+    await load(pdfB, true);
+    await settle();
+    const after = await snapshot();
+    assert.equal(after.tocScrollTop, reference.tocScrollTop);
+    assert.deepEqual(after.expanded, reference.expanded);
+    await page.click("#pr-collapse-all");
+    for (const title of ["Chapter 2", "Chapter 3", "Section 3.2"]) {
+      await clickTwisty(title);
+    }
+  });
+
+  await t.test("find in document", async () => {
+    await page.fill("#pr-find", "Subsection 5.2.1");
+    await page.waitForFunction(() => /of/.test(document.getElementById("pr-find-result").textContent), null, { timeout: 5000 });
+    const text = await page.textContent("#pr-find-result");
+    assert.match(text, /^\d+ of \d+$/);
+  });
+
+  await t.test("sidebar state survives a reload", async () => {
+    await page.click("#pr-sidebar-toggle");
+    await load(pdfA, true);
+    await settle();
+    assert.equal((await snapshot()).sidebarHidden, true);
+    await page.click("#pr-sidebar-toggle");
+    assert.equal((await snapshot()).sidebarHidden, false);
+  });
+
+  await t.test("state is restored when the webview is re-created", async () => {
+    await clickLabel("Section 2.1");
+    await settle(800);
+    const reference = await snapshot();
+    await page.reload();
+    // Control for the blank-frame detector: a first load has no previous
+    // view, so the detector must report blank frames here.
+    const stop = await watchFrames();
+    await load(pdfA, false);
+    await page.waitForFunction(() => document.querySelector(".pr-toc-page")?.textContent !== "");
+    await settle(800);
+    const frames = await stop();
+    assert.ok(frames.blank > 0, "the blank-frame detector found no blank frame on a first load");
+    const after = await snapshot();
+    assert.equal(after.page, reference.page);
+    assert.equal(after.scale, "page-width");
+    assert.deepEqual(after.expanded, reference.expanded);
+  });
+
+  await t.test("no errors in the console", () => {
+    assert.deepEqual(problems, []);
+  });
+
+  await page.screenshot({ path: join(root, "test", "screenshot.png") });
+});

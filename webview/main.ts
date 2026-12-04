@@ -1,0 +1,726 @@
+// "./pdfjs" must be the first import: it sets globalThis.pdfjsLib, which
+// pdf_viewer.mjs reads when it is evaluated.
+import { getDocument, PasswordResponses, PDFWorker, type PDFDocumentLoadingTask, type PDFDocumentProxy } from "./pdfjs";
+import { FindState } from "pdfjs-dist/web/pdf_viewer.mjs";
+import { DocView, type ViewLocation, type ViewTarget } from "./docView";
+import { OutlineView, resolveOutlinePositions, type OutlineNode, type PdfOutlineItem } from "./outline";
+
+// ------------------------------------------------------------------ setup
+
+interface Config {
+  workerUrl: string;
+  cMapUrl: string;
+  standardFontDataUrl: string;
+  wasmUrl: string;
+  imageResourcesPath: string;
+  defaultZoom: string;
+}
+
+/** Stored with vscode.setState(). VS Code returns it when it re-creates the webview. */
+interface SavedState {
+  location?: ViewLocation | null;
+  scale?: string;
+  sidebarVisible?: boolean;
+  sidebarWidth?: number;
+  toc?: Record<string, boolean>;
+  tocScrollTop?: number;
+}
+
+type HostMessage =
+  | { type: "load"; id: number; data: Uint8Array; reload: boolean }
+  | { type: "password"; password: string | null }
+  | { type: "fileDeleted" }
+  | { type: "error"; message: string }
+  | { type: "toggleSidebar" };
+
+declare function acquireVsCodeApi(): {
+  postMessage(message: unknown): void;
+  getState(): unknown;
+  setState(state: unknown): void;
+};
+
+const vscode = acquireVsCodeApi();
+const config = JSON.parse(document.getElementById("pr-config")!.textContent!) as Config;
+const saved = (vscode.getState() ?? {}) as SavedState;
+
+const DEFAULT_SIDEBAR_WIDTH = 280;
+const PRESET_SCALES = new Set(["auto", "page-width", "page-fit"]);
+
+const byId = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const ui = {
+  sidebarToggle: byId<HTMLButtonElement>("pr-sidebar-toggle"),
+  prev: byId<HTMLButtonElement>("pr-prev"),
+  next: byId<HTMLButtonElement>("pr-next"),
+  page: byId<HTMLInputElement>("pr-page"),
+  pageCount: byId<HTMLSpanElement>("pr-page-count"),
+  zoomOut: byId<HTMLButtonElement>("pr-zoom-out"),
+  zoomIn: byId<HTMLButtonElement>("pr-zoom-in"),
+  scale: byId<HTMLSelectElement>("pr-scale"),
+  scaleCustom: byId<HTMLOptionElement>("pr-scale-custom"),
+  find: byId<HTMLInputElement>("pr-find"),
+  findResult: byId<HTMLSpanElement>("pr-find-result"),
+  findPrev: byId<HTMLButtonElement>("pr-find-prev"),
+  findNext: byId<HTMLButtonElement>("pr-find-next"),
+  outline: byId<HTMLDivElement>("pr-outline"),
+  collapseAll: byId<HTMLButtonElement>("pr-collapse-all"),
+  expandAll: byId<HTMLButtonElement>("pr-expand-all"),
+  resizer: byId<HTMLDivElement>("pr-resizer"),
+  viewerArea: byId<HTMLDivElement>("pr-viewer-area"),
+  message: byId<HTMLDivElement>("pr-message"),
+};
+
+/**
+ * One pdf.js worker for the lifetime of the webview. Documents are passed an
+ * explicit PDFWorker, so destroying a document does not stop the worker.
+ *
+ * The worker script is loaded from a blob URL: a webview resource URL has a
+ * different origin than the webview, and browsers do not start a worker from
+ * a cross-origin URL.
+ */
+const workerPromise: Promise<PDFWorker> = (async () => {
+  const response = await fetch(config.workerUrl);
+  if (!response.ok) {
+    throw new Error(`Cannot load the pdf.js worker (HTTP ${response.status}).`);
+  }
+  const source = await response.text();
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  return PDFWorker.create({ port: new Worker(url, { type: "module" }) });
+})();
+
+// ------------------------------------------------------------------ state
+
+/** The document on screen. */
+let active: DocView | null = null;
+/** A document that is loading or rendering behind `active`. */
+let staging: { task: PDFDocumentLoadingTask; view: DocView | null } | null = null;
+let loadGeneration = 0;
+
+/**
+ * The position that the next reload restores. It is set when a reload starts
+ * and cleared when the user scrolls, zooms or navigates. While it is set, all
+ * reloads restore this position, not the position on screen. This matters
+ * when an intermediate reload shows a shorter document (for example during a
+ * LaTeX run): the view is clamped to the last page, and the next reload goes
+ * back to the original position.
+ */
+let pinnedTarget: ViewTarget | null =
+  saved.location || saved.scale ? { location: saved.location ?? null, scale: saved.scale ?? config.defaultZoom } : null;
+
+let sidebarVisible = saved.sidebarVisible ?? true;
+let sidebarWidth = saved.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
+let tocScrollTop = saved.tocScrollTop ?? 0;
+let documentPassword: string | undefined;
+let passwordResolver: ((password: string | null) => void) | null = null;
+
+const outlineView = new OutlineView(
+  ui.outline,
+  {
+    navigate: (node) => navigateToOutlineNode(node),
+    stateChanged: () => {
+      // Collapsing or expanding changes which row marks the current section.
+      updateCurrentOutlineItem(false);
+      persistSoon();
+    },
+  },
+  saved.toc,
+);
+
+function currentTarget(): ViewTarget {
+  if (pinnedTarget) {
+    return pinnedTarget;
+  }
+  if (active) {
+    return { location: active.location, scale: active.viewer.currentScaleValue || config.defaultZoom };
+  }
+  return { location: null, scale: config.defaultZoom };
+}
+
+/** The user moved the view: the next reload keeps the position on screen. */
+function userNavigated(): void {
+  pinnedTarget = null;
+}
+
+// ------------------------------------------------------------------ loading
+
+async function openDocument(message: Extract<HostMessage, { type: "load" }>): Promise<void> {
+  const generation = ++loadGeneration;
+  cancelStaging();
+  const isReload = active !== null;
+  if (isReload && !pinnedTarget) {
+    pinnedTarget = currentTarget();
+  }
+  const loadingTimer = isReload ? undefined : setTimeout(() => showMessage("Loading…", "info"), 400);
+
+  let task: PDFDocumentLoadingTask | undefined;
+  let passwordCancelled = false;
+  let pdfDocument: PDFDocumentProxy;
+  let outline: PdfOutlineItem[] | null;
+  try {
+    const worker = await workerPromise;
+    if (generation !== loadGeneration) {
+      return;
+    }
+    const newTask = getDocument({
+      data: message.data,
+      worker,
+      password: documentPassword,
+      cMapUrl: config.cMapUrl,
+      cMapPacked: true,
+      standardFontDataUrl: config.standardFontDataUrl,
+      wasmUrl: config.wasmUrl,
+      // The webview fetches these files. The worker runs from a blob URL and
+      // cannot read webview resources.
+      useWorkerFetch: false,
+    });
+    task = newTask;
+    newTask.onPassword = (update: (password: string) => void, reason: number) => {
+      void requestPassword(reason === PasswordResponses.INCORRECT_PASSWORD).then((password) => {
+        if (password === null) {
+          passwordCancelled = true;
+          void newTask.destroy();
+        } else {
+          documentPassword = password;
+          update(password);
+        }
+      });
+    };
+    staging = { task: newTask, view: null };
+    pdfDocument = await newTask.promise;
+    outline = (await pdfDocument.getOutline().catch(() => null)) as PdfOutlineItem[] | null;
+  } catch (error) {
+    clearTimeout(loadingTimer);
+    if (generation !== loadGeneration) {
+      return;
+    }
+    staging = null;
+    void task?.destroy();
+    const text = passwordCancelled ? "The document is password protected." : errorText(error);
+    showMessage(
+      active ? `The changed file could not be loaded: ${text} The previous version is shown.` : `Cannot open the PDF: ${text}`,
+      "error",
+    );
+    vscode.postMessage({ type: "loadFailed", id: message.id, message: text, passwordCancelled });
+    return;
+  }
+  clearTimeout(loadingTimer);
+  if (generation !== loadGeneration) {
+    void task.destroy();
+    return;
+  }
+
+  const view = new DocView(ui.viewerArea, config.imageResourcesPath, task, pdfDocument, currentTarget(), isReload);
+  staging.view = view;
+  attachViewListeners(view);
+  const positions = resolveOutlinePositions(pdfDocument, outline);
+
+  if (isReload) {
+    // Render the new document behind the old one. Swap when the pages in view
+    // are drawn, so the reload does not flash empty pages.
+    await withTimeout(view.whenPagesInitialized(), 3000);
+    await withTimeout(view.whenAllPagesLoaded(), 1500);
+    if (generation !== loadGeneration) {
+      return;
+    }
+    // All page sizes are known now. Apply the position again in case pages
+    // before it have a different size than page 1.
+    view.restore(currentTarget());
+    await withTimeout(view.whenVisiblePagesRendered(), 2000);
+    const resolved = await withTimeout(positions, 500);
+    if (generation !== loadGeneration) {
+      return;
+    }
+    swapIn(view, outline, resolved ?? null);
+    if (!resolved) {
+      void positions.then((p) => outlineView.setPositions(outline, p)).then(() => updateCurrentOutlineItem());
+    }
+  } else {
+    swapIn(view, outline, null);
+    void positions.then((p) => outlineView.setPositions(outline, p)).then(() => updateCurrentOutlineItem());
+    // On the first load, pages after page 1 get their real size later.
+    void view.whenAllPagesLoaded().then(() => {
+      if (view === active && !view.userInteracted) {
+        view.restore(currentTarget());
+      }
+    });
+  }
+  hideMessage();
+  vscode.postMessage({ type: "loaded", id: message.id });
+}
+
+function cancelStaging(): void {
+  if (!staging) {
+    return;
+  }
+  if (staging.view) {
+    staging.view.destroy();
+  } else {
+    void staging.task.destroy();
+  }
+  staging = null;
+}
+
+/** Shows `view` in place of the active view and updates toolbar and TOC. */
+function swapIn(view: DocView, outline: PdfOutlineItem[] | null, positions: Awaited<ReturnType<typeof resolveOutlinePositions>> | null): void {
+  const old = active;
+  const hadFocus = old !== null && old.container.contains(document.activeElement);
+  if (old) {
+    // The user can have scrolled the old view while the new one rendered.
+    view.restore(currentTarget());
+  }
+  view.container.classList.remove("pr-staging");
+  active = view;
+  staging = null;
+  old?.destroy();
+  if (hadFocus || document.activeElement === document.body || document.activeElement === null) {
+    view.container.focus({ preventScroll: true });
+  }
+
+  updateToolbar();
+  resetFind();
+
+  // Build the new tree and restore the scroll position in the same task, so
+  // the sidebar is never painted in an intermediate state.
+  const scrollTop = old ? ui.outline.scrollTop : tocScrollTop;
+  outlineView.setOutline(outline, positions);
+  if (sidebarVisible) {
+    ui.outline.scrollTop = scrollTop;
+  }
+  if (!old && saved.sidebarVisible === undefined && outlineView.isEmpty) {
+    // No TOC and the user never toggled the sidebar: use the space for pages.
+    setSidebarVisible(false, false);
+  }
+  updateCurrentOutlineItem();
+}
+
+function attachViewListeners(view: DocView): void {
+  const bus = view.eventBus;
+  bus.on("pagechanging", () => {
+    if (view === active) {
+      updatePageNumber();
+    }
+  });
+  bus.on("scalechanging", (event: { scale: number; presetValue?: string }) => {
+    if (view === active) {
+      updateScaleSelect(event.scale, event.presetValue);
+      persistSoon();
+    }
+  });
+  bus.on("updateviewarea", () => {
+    if (view === active) {
+      updateCurrentOutlineItem();
+      persistSoon();
+    }
+  });
+  bus.on("updatefindmatchescount", (event: { matchesCount: MatchesCount }) => {
+    if (view === active) {
+      showFindResult(FindState.FOUND, event.matchesCount);
+    }
+  });
+  bus.on("updatefindcontrolstate", (event: { state: number; matchesCount: MatchesCount }) => {
+    if (view === active) {
+      showFindResult(event.state, event.matchesCount);
+    }
+  });
+  for (const type of ["wheel", "keydown", "pointerdown", "touchstart"]) {
+    view.container.addEventListener(
+      type,
+      () => {
+        if (view === active) {
+          userNavigated();
+        }
+      },
+      { passive: true },
+    );
+  }
+  view.container.addEventListener("wheel", (event) => onWheelZoom(view, event), { passive: false });
+}
+
+function requestPassword(incorrect: boolean): Promise<string | null> {
+  passwordResolver?.(null);
+  return new Promise((resolve) => {
+    passwordResolver = resolve;
+    vscode.postMessage({ type: "passwordRequest", incorrect });
+  });
+}
+
+// ------------------------------------------------------------------ TOC
+
+function navigateToOutlineNode(node: OutlineNode): void {
+  if (!active) {
+    return;
+  }
+  userNavigated();
+  const { dest, url, action } = node.item;
+  if (dest) {
+    void active.linkService.goToDestination(dest);
+  } else if (url) {
+    vscode.postMessage({ type: "openExternal", url });
+  } else if (action) {
+    active.linkService.executeNamedAction(action);
+  } else if (node.pageIndex !== null) {
+    active.linkService.goToPage(node.pageIndex + 1);
+  }
+}
+
+function updateCurrentOutlineItem(scroll = true): void {
+  const location = active?.location;
+  if (location) {
+    outlineView.highlight(location.pageNumber - 1, location.top, scroll);
+  }
+}
+
+ui.collapseAll.addEventListener("click", () => outlineView.collapseAll());
+ui.expandAll.addEventListener("click", () => outlineView.expandAll());
+ui.outline.addEventListener(
+  "scroll",
+  () => {
+    tocScrollTop = ui.outline.scrollTop;
+    persistSoon();
+  },
+  { passive: true },
+);
+
+// ------------------------------------------------------------------ sidebar
+
+function setSidebarVisible(visible: boolean, persist = true): void {
+  sidebarVisible = visible;
+  document.body.classList.toggle("pr-sidebar-hidden", !visible);
+  ui.sidebarToggle.setAttribute("aria-pressed", String(visible));
+  if (visible) {
+    // An element with display: none loses its scroll position.
+    ui.outline.scrollTop = tocScrollTop;
+  }
+  if (persist) {
+    saved.sidebarVisible = visible;
+    persistSoon();
+  }
+}
+
+function setSidebarWidth(width: number): void {
+  const max = Math.max(160, Math.floor(window.innerWidth * 0.7));
+  sidebarWidth = Math.min(max, Math.max(120, Math.round(width)));
+  document.documentElement.style.setProperty("--pr-sidebar-width", `${sidebarWidth}px`);
+}
+
+ui.sidebarToggle.addEventListener("click", () => setSidebarVisible(!sidebarVisible));
+
+ui.resizer.addEventListener("pointerdown", (event) => {
+  event.preventDefault();
+  ui.resizer.setPointerCapture(event.pointerId);
+  ui.resizer.classList.add("pr-dragging");
+  document.body.classList.add("pr-resizing");
+  const left = ui.resizer.parentElement!.getBoundingClientRect().left;
+  const onMove = (e: PointerEvent) => setSidebarWidth(e.clientX - left);
+  const onEnd = () => {
+    ui.resizer.removeEventListener("pointermove", onMove);
+    ui.resizer.removeEventListener("pointerup", onEnd);
+    ui.resizer.removeEventListener("pointercancel", onEnd);
+    ui.resizer.classList.remove("pr-dragging");
+    document.body.classList.remove("pr-resizing");
+    persistSoon();
+  };
+  ui.resizer.addEventListener("pointermove", onMove);
+  ui.resizer.addEventListener("pointerup", onEnd);
+  ui.resizer.addEventListener("pointercancel", onEnd);
+});
+ui.resizer.addEventListener("dblclick", () => {
+  setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+  persistSoon();
+});
+
+// Zoom presets such as "page-width" depend on the size of the view.
+let resizeFrame = 0;
+new ResizeObserver(() => {
+  if (resizeFrame) {
+    return;
+  }
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0;
+    for (const view of [active, staging?.view]) {
+      if (!view) {
+        continue;
+      }
+      const value = view.viewer.currentScaleValue;
+      if (PRESET_SCALES.has(value)) {
+        view.viewer.currentScaleValue = value;
+      }
+      view.viewer.update();
+    }
+  });
+}).observe(ui.viewerArea);
+
+// ------------------------------------------------------------------ toolbar
+
+function updateToolbar(): void {
+  ui.pageCount.textContent = active ? `/ ${active.numPages}` : "";
+  updatePageNumber();
+  if (active) {
+    updateScaleSelect(active.viewer.currentScale, active.viewer.currentScaleValue);
+  }
+}
+
+function updatePageNumber(): void {
+  if (!active) {
+    ui.page.value = "";
+    return;
+  }
+  const page = active.viewer.currentPageNumber;
+  if (document.activeElement !== ui.page) {
+    ui.page.value = String(page);
+  }
+  ui.prev.disabled = page <= 1;
+  ui.next.disabled = page >= active.numPages;
+}
+
+function updateScaleSelect(scale: number, presetValue: string | undefined): void {
+  const options = Array.from(ui.scale.options);
+  const preset = presetValue && options.find((o) => o.value === presetValue && o !== ui.scaleCustom);
+  const numeric = options.find((o) => o !== ui.scaleCustom && Math.abs(Number(o.value) - scale) < 0.001);
+  const match = preset || numeric;
+  if (match) {
+    ui.scale.value = match.value;
+  } else if (scale > 0) {
+    ui.scaleCustom.textContent = `${Math.round(scale * 100)}%`;
+    ui.scale.value = ui.scaleCustom.value;
+  }
+}
+
+ui.prev.addEventListener("click", () => {
+  userNavigated();
+  active?.viewer.previousPage();
+});
+ui.next.addEventListener("click", () => {
+  userNavigated();
+  active?.viewer.nextPage();
+});
+ui.page.addEventListener("focus", () => ui.page.select());
+ui.page.addEventListener("change", () => {
+  if (!active) {
+    return;
+  }
+  const page = Number.parseInt(ui.page.value, 10);
+  if (Number.isInteger(page)) {
+    userNavigated();
+    active.viewer.currentPageNumber = Math.min(active.numPages, Math.max(1, page));
+  }
+  ui.page.value = String(active.viewer.currentPageNumber);
+});
+ui.page.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    ui.page.dispatchEvent(new Event("change"));
+    active?.container.focus({ preventScroll: true });
+  } else if (event.key === "Escape") {
+    updatePageNumber();
+    active?.container.focus({ preventScroll: true });
+  }
+});
+ui.zoomOut.addEventListener("click", () => {
+  userNavigated();
+  active?.viewer.decreaseScale();
+});
+ui.zoomIn.addEventListener("click", () => {
+  userNavigated();
+  active?.viewer.increaseScale();
+});
+ui.scale.addEventListener("change", () => {
+  if (active && ui.scale.value !== ui.scaleCustom.value) {
+    userNavigated();
+    active.viewer.currentScaleValue = ui.scale.value;
+  }
+});
+
+function onWheelZoom(view: DocView, event: WheelEvent): void {
+  if (!(event.ctrlKey || event.metaKey) || view !== active) {
+    return;
+  }
+  event.preventDefault();
+  const rect = view.container.getBoundingClientRect();
+  const origin = [event.clientX - rect.left, event.clientY - rect.top];
+  const pixels = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? event.deltaY * 30 : event.deltaY;
+  if (Math.abs(pixels) < 50) {
+    // Touchpad pinch: many small events.
+    view.viewer.updateScale({ scaleFactor: Math.exp(-pixels / 100), origin, drawingDelay: 400 });
+  } else {
+    view.viewer.updateScale({ steps: pixels < 0 ? 1 : -1, origin, drawingDelay: 400 });
+  }
+}
+
+// ------------------------------------------------------------------ find
+
+interface MatchesCount {
+  current: number;
+  total: number;
+}
+
+function find(again: boolean, findPrevious: boolean): void {
+  if (!active) {
+    return;
+  }
+  const query = ui.find.value;
+  if (!query) {
+    active.eventBus.dispatch("findbarclose", { source: null });
+    resetFind();
+    return;
+  }
+  userNavigated();
+  active.eventBus.dispatch("find", {
+    source: null,
+    type: again ? "again" : "",
+    query,
+    caseSensitive: false,
+    entireWord: false,
+    highlightAll: true,
+    findPrevious,
+    matchDiacritics: false,
+  });
+}
+
+function showFindResult(state: number, count: MatchesCount | undefined): void {
+  const notFound = state === FindState.NOT_FOUND;
+  ui.find.classList.toggle("pr-not-found", notFound);
+  if (notFound) {
+    ui.findResult.textContent = "No results";
+  } else if (count && count.total > 0) {
+    ui.findResult.textContent = `${count.current} of ${count.total}`;
+  } else if (state !== FindState.PENDING) {
+    ui.findResult.textContent = "";
+  }
+}
+
+function resetFind(): void {
+  ui.find.classList.remove("pr-not-found");
+  ui.findResult.textContent = "";
+}
+
+ui.find.addEventListener("input", () => find(false, false));
+ui.find.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    find(true, event.shiftKey);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    active?.eventBus.dispatch("findbarclose", { source: null });
+    resetFind();
+    active?.container.focus({ preventScroll: true });
+  }
+});
+ui.findNext.addEventListener("click", () => find(true, false));
+ui.findPrev.addEventListener("click", () => find(true, true));
+
+// ------------------------------------------------------------------ keyboard
+
+window.addEventListener("keydown", (event) => {
+  const mod = event.ctrlKey || event.metaKey;
+  if (mod && !event.altKey && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    ui.find.focus();
+    ui.find.select();
+    return;
+  }
+  if (event.key === "F3") {
+    event.preventDefault();
+    find(true, event.shiftKey);
+    return;
+  }
+  // Single-key shortcuts only when the focus is on the pages.
+  if (!active || mod || event.altKey || !active.container.contains(document.activeElement)) {
+    return;
+  }
+  switch (event.key) {
+    case "n":
+    case "j":
+      active.viewer.nextPage();
+      break;
+    case "p":
+    case "k":
+      active.viewer.previousPage();
+      break;
+    case "+":
+    case "=":
+      active.viewer.increaseScale();
+      break;
+    case "-":
+      active.viewer.decreaseScale();
+      break;
+    default:
+      return;
+  }
+  userNavigated();
+  event.preventDefault();
+});
+
+// ------------------------------------------------------------------ messages
+
+let messageTimer: ReturnType<typeof setTimeout> | undefined;
+
+function showMessage(text: string, kind: "info" | "warning" | "error"): void {
+  clearTimeout(messageTimer);
+  ui.message.textContent = text;
+  ui.message.className = kind === "info" ? "" : `pr-${kind}`;
+  ui.message.hidden = false;
+}
+
+function hideMessage(): void {
+  clearTimeout(messageTimer);
+  ui.message.hidden = true;
+}
+
+ui.message.addEventListener("click", hideMessage);
+
+function errorText(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  return /[.!?]$/.test(text) ? text : `${text}.`;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  return Promise.race([promise, new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), ms))]);
+}
+
+// ------------------------------------------------------------------ persistence
+
+let persistTimer: ReturnType<typeof setTimeout> | undefined;
+
+function persistSoon(): void {
+  persistTimer ??= setTimeout(() => {
+    persistTimer = undefined;
+    const target = currentTarget();
+    const state: SavedState = {
+      location: target.location,
+      scale: target.scale,
+      sidebarVisible: saved.sidebarVisible,
+      sidebarWidth,
+      toc: outlineView.getState(),
+      tocScrollTop,
+    };
+    vscode.setState(state);
+  }, 300);
+}
+
+// ------------------------------------------------------------------ start
+
+window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
+  const message = event.data;
+  switch (message.type) {
+    case "load":
+      void openDocument(message);
+      break;
+    case "password":
+      passwordResolver?.(message.password);
+      passwordResolver = null;
+      break;
+    case "fileDeleted":
+      showMessage(active ? "The file was deleted. The last loaded version is shown." : "The file was deleted.", "warning");
+      break;
+    case "error":
+      showMessage(message.message, "error");
+      break;
+    case "toggleSidebar":
+      setSidebarVisible(!sidebarVisible);
+      break;
+  }
+});
+
+setSidebarWidth(sidebarWidth);
+setSidebarVisible(sidebarVisible, false);
+workerPromise.catch((error: unknown) => showMessage(`Cannot start the PDF renderer: ${errorText(error)}`, "error"));
+vscode.postMessage({ type: "ready" });
