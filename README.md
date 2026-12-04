@@ -107,7 +107,8 @@ npm test             # CHROME_PATH=/path/to/chrome selects the browser
 ### GitHub Actions
 
 `.github/workflows/ci.yml` runs the tests and builds the VSIX for every pull
-request and every push to `main`. The VSIX is an artifact of the workflow run.
+request, every push to `main` and every tag `v*`. The VSIX is an artifact of
+the workflow run.
 
 To publish a version to [Open VSX](https://open-vsx.org):
 
@@ -115,10 +116,36 @@ To publish a version to [Open VSX](https://open-vsx.org):
 2. Push the tag `v0.1.1`. The `publish` job checks that the tag and the version
    are the same, and publishes the VSIX of the `build` job.
 
-The `publish` job needs the repository secret `OVSX_PAT`, an Open VSX access
-token for the namespace `hannesweisbach`. To check the token without publishing,
-start the workflow by hand (**Actions → Build and publish → Run workflow**).
-The `verify-token` job then runs `ovsx verify-pat`.
+A tag with `rc` in its name, for example `v0.1.1rc1`, is a release candidate.
+For such a tag only the `build` job runs: the VSIX is an artifact of the run,
+and nothing is published.
+
+The `publish` job uses trusted publishing: it gets an OIDC token from GitHub,
+and `ovsx` exchanges it for an Open VSX publishing token that is valid for a
+few minutes. No stored token is necessary. The job runs in the GitHub
+environment `open-vsx`.
+
+Open VSX registers a trusted publisher only for an extension that already has
+a published version. Set up the first release as follows:
+
+1. Log in to [open-vsx.org](https://open-vsx.org) with GitHub, link an Eclipse
+   account, and sign the Publisher Agreement. Create an access token.
+2. Create the namespace: `npx ovsx create-namespace hannesweisbach -p <token>`.
+3. In the GitHub repository, create the environment `open-vsx`
+   (**Settings → Environments**). Under **Deployment branches and tags**,
+   allow the tag pattern `v*` only. Turn off **Allow administrators to bypass
+   configured protection rules**. Add the token as the environment secret
+   `OVSX_PAT`.
+4. Push the tag of the first version. While `OVSX_PAT` is set, `ovsx` publishes
+   with the token.
+5. On open-vsx.org, open **Settings → Trusted Publishers** and register
+   GitHub Actions for the extension `hannesweisbach.pdf-live`: owner
+   `hannesweisbach`, repository `vsc-pdf`, workflow `ci.yml`, environment
+   `open-vsx`.
+6. Delete the secret `OVSX_PAT` and delete the token on open-vsx.org.
+
+Each later tag `v*` then publishes without a token. If the workflow file is
+renamed, delete the trusted publisher on open-vsx.org and register it again.
 
 Source layout:
 
