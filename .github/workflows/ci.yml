@@ -6,6 +6,9 @@ name: Build and publish
 # verify-token: manual start only (Actions -> Build and publish -> Run workflow).
 #               Checks that the secret OVSX_PAT can publish to the namespace,
 #               without publishing anything.
+#
+# The jobs that read the secret OVSX_PAT do not use the npm cache, so that a
+# cache entry written by another run cannot change the code that they run.
 
 on:
   push:
@@ -21,8 +24,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -33,14 +36,14 @@ jobs:
         run: npm test
       - name: Package
         run: npm run package
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vsix
           path: "*.vsix"
           if-no-files-found: error
       - name: Upload the screenshot of the browser test
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-screenshot
           path: test/screenshot.png
@@ -51,11 +54,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: npm
       - run: npm ci
       - name: Check that the tag is the version in package.json
         run: |
@@ -64,7 +66,7 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match package.json version $version"
             exit 1
           fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: vsix
       - name: Publish to Open VSX
@@ -76,11 +78,10 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: npm
       - run: npm ci
       - name: Verify the Open VSX token
         run: npx ovsx verify-pat "$(node -p "require('./package.json').publisher")" -p "$OVSX_PAT"
