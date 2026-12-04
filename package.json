@@ -3,7 +3,8 @@
   "displayName": "PDF Live",
   "description": "PDF viewer based on pdf.js. Shows the table of contents in a sidebar. Reloads the PDF when the file changes and restores the page, zoom and expanded TOC entries.",
   "version": "0.1.0",
-  "publisher": "local",
+  "publisher": "cobalt-labs",
+  "license": "MIT",
   "private": true,
   "repository": {
     "type": "git",
@@ -95,7 +96,7 @@
     "typecheck": "tsc --noEmit -p . && tsc --noEmit -p webview",
     "test": "npm run build && node --test test/extension.test.mjs test/webview.test.mjs",
     "fixtures": "./test/make-fixtures.sh",
-    "package": "npm run typecheck && npm run build -- --production && vsce package --no-dependencies --skip-license"
+    "package": "npm run typecheck && npm run build -- --production && vsce package --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",

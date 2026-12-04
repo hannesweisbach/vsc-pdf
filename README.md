@@ -108,3 +108,9 @@ functions that older Electron versions of VS Code do not have.
 - No thumbnails, no printing, no saving of form fields or annotations.
 - JavaScript in PDF files is not executed.
 - CMYK images with ICC profiles are converted without the profile.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The extension contains pdf.js, which is under the
+Apache License 2.0. The VSIX contains its license text in
+`dist/webview/LICENSE-pdfjs.txt`.
