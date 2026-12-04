@@ -57,6 +57,9 @@ ${options.headExtra ?? ""}</head>
 <div id="pr-toolbar" role="toolbar">
   <button id="pr-sidebar-toggle" class="pr-icon-button" title="Toggle Table of Contents" aria-pressed="true">${ICONS.sidebar}</button>
   <span class="pr-separator"></span>
+  <button id="pr-back" class="pr-icon-button" title="Back (Alt+Left)">${ICONS.arrowLeft}</button>
+  <button id="pr-forward" class="pr-icon-button" title="Forward (Alt+Right)">${ICONS.arrowRight}</button>
+  <span class="pr-separator"></span>
   <button id="pr-prev" class="pr-icon-button" title="Previous Page">${ICONS.chevronUp}</button>
   <button id="pr-next" class="pr-icon-button" title="Next Page">${ICONS.chevronDown}</button>
   <input id="pr-page" type="text" inputmode="numeric" autocomplete="off" aria-label="Page number" value="">
@@ -118,6 +121,8 @@ const ICONS = {
   minus: svg("M3 8h10"),
   plus: svg("M3 8h10M8 3v10"),
   arrowUp: svg("M8 13V3M4 7l4-4 4 4"),
+  arrowLeft: svg("M13 8H3M7 4 3 8l4 4"),
+  arrowRight: svg("M3 8h10M9 4l4 4-4 4"),
   arrowDown: svg("M8 3v10M4 9l4 4 4-4"),
   collapseAll: svg("M4 8.5l4-4 4 4M4 12.5l4-4 4 4"),
   expandAll: svg("M4 3.5l4 4 4-4M4 7.5l4 4 4-4"),

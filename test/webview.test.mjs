@@ -363,6 +363,62 @@ test("webview", async (t) => {
     assert.match(text, /^\d+ of \d+$/);
   });
 
+  await t.test("Back and Forward after a link in the document", async () => {
+    const near = (a, b) => {
+      const ok = a.page === b.page && Math.abs(a.scrollTop - b.scrollTop) <= 1;
+      if (!ok) {
+        console.log(`position: page ${a.page} scrollTop ${a.scrollTop}, expected page ${b.page} scrollTop ${b.scrollTop}`);
+      }
+      return ok;
+    };
+    await page.fill("#pr-page", "1");
+    await page.press("#pr-page", "Enter");
+    await settle(600);
+    // Page 1 is the table of contents of the LaTeX document, with links.
+    // Playwright scrolls an element into view before a click, so scroll first
+    // and take the reference position after that.
+    const link = page.locator('.pr-viewer-container:not(.pr-staging) a[href="#chapter.4"]').first();
+    await link.scrollIntoViewIfNeeded();
+    await settle(600);
+    const start = await snapshot();
+    assert.equal(start.page, "1");
+    await link.click();
+    await settle(600);
+    const target = await snapshot();
+    assert.notEqual(target.page, "1");
+    assert.equal(await page.isEnabled("#pr-forward"), false);
+
+    await page.click("#pr-back");
+    await settle(600);
+    assert.ok(near(await snapshot(), start), "toolbar Back");
+    await page.click("#pr-forward");
+    await settle(600);
+    assert.ok(near(await snapshot(), target), "toolbar Forward");
+
+    // Command from the extension (keybinding).
+    await page.evaluate(() => window.postMessage({ type: "navigate", direction: "back" }, "*"));
+    await settle(600);
+    assert.ok(near(await snapshot(), start), "navigate message");
+
+    // Mouse button 5 (Forward).
+    await page.evaluate(() =>
+      document
+        .querySelector(".pr-viewer-container:not(.pr-staging)")
+        .dispatchEvent(new MouseEvent("mouseup", { button: 4, bubbles: true })),
+    );
+    await settle(600);
+    assert.ok(near(await snapshot(), target), "mouse Forward button");
+
+    // The history stays across a reload.
+    await load(pdfA, true);
+    await settle();
+    await page.click("#pr-back");
+    await settle(600);
+    assert.ok(near(await snapshot(), start), "Back after a reload");
+    const last = await page.evaluate(() => window.__posted.filter((m) => m.type === "history").at(-1));
+    assert.deepEqual(last, { type: "history", canGoBack: true, canGoForward: true });
+  });
+
   await t.test("sidebar state survives a reload", async () => {
     await page.click("#pr-sidebar-toggle");
     await load(pdfA, true);

@@ -12,7 +12,14 @@ type WebviewMessage =
   | { type: "loaded"; id: number }
   | { type: "loadFailed"; id: number; message: string; passwordCancelled: boolean }
   | { type: "passwordRequest"; incorrect: boolean }
-  | { type: "openExternal"; url: string };
+  | { type: "openExternal"; url: string }
+  | { type: "history"; canGoBack: boolean; canGoForward: boolean };
+
+/** Whether the webview has positions for Back and Forward. */
+export interface HistoryState {
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
 
 /** Time between two checks of a file that does not end with %%EOF yet. */
 const INCOMPLETE_RETRY_MS = 250;
@@ -35,6 +42,11 @@ const POLL_MS = 1000;
 export class PdfPreview {
   private readonly disposables: vscode.Disposable[] = [];
   private disposed = false;
+
+  private readonly onDidChangeHistoryEmitter = new vscode.EventEmitter<void>();
+  /** Fires when Back or Forward becomes available or unavailable. */
+  readonly onDidChangeHistory = this.onDidChangeHistoryEmitter.event;
+  history: HistoryState = { canGoBack: false, canGoForward: false };
   private ready = false;
 
   /** A change arrived while the panel was hidden. */
@@ -94,6 +106,10 @@ export class PdfPreview {
     this.post({ type: "toggleSidebar" });
   }
 
+  navigate(direction: "back" | "forward"): void {
+    this.post({ type: "navigate", direction });
+  }
+
   private dispose(): void {
     this.disposed = true;
     clearTimeout(this.retryTimer);
@@ -101,6 +117,7 @@ export class PdfPreview {
     for (const d of this.disposables) {
       d.dispose();
     }
+    this.onDidChangeHistoryEmitter.dispose();
   }
 
   private post(message: unknown): void {
@@ -139,6 +156,10 @@ export class PdfPreview {
         this.post({ type: "password", password: password ?? null });
         break;
       }
+      case "history":
+        this.history = { canGoBack: message.canGoBack, canGoForward: message.canGoForward };
+        this.onDidChangeHistoryEmitter.fire();
+        break;
       case "openExternal": {
         let uri: vscode.Uri;
         try {

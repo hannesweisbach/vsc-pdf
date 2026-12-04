@@ -3,6 +3,7 @@
 import { getDocument, PasswordResponses, PDFWorker, type PDFDocumentLoadingTask, type PDFDocumentProxy } from "./pdfjs";
 import { FindState } from "pdfjs-dist/web/pdf_viewer.mjs";
 import { DocView, type ViewLocation, type ViewTarget } from "./docView";
+import { NavigationHistory } from "./history";
 import { OutlineView, resolveOutlinePositions, type OutlineNode, type PdfOutlineItem } from "./outline";
 
 // ------------------------------------------------------------------ setup
@@ -31,7 +32,8 @@ type HostMessage =
   | { type: "password"; password: string | null }
   | { type: "fileDeleted" }
   | { type: "error"; message: string }
-  | { type: "toggleSidebar" };
+  | { type: "toggleSidebar" }
+  | { type: "navigate"; direction: "back" | "forward" };
 
 declare function acquireVsCodeApi(): {
   postMessage(message: unknown): void;
@@ -49,6 +51,8 @@ const PRESET_SCALES = new Set(["auto", "page-width", "page-fit"]);
 const byId = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const ui = {
   sidebarToggle: byId<HTMLButtonElement>("pr-sidebar-toggle"),
+  back: byId<HTMLButtonElement>("pr-back"),
+  forward: byId<HTMLButtonElement>("pr-forward"),
   prev: byId<HTMLButtonElement>("pr-prev"),
   next: byId<HTMLButtonElement>("pr-next"),
   page: byId<HTMLInputElement>("pr-page"),
@@ -124,6 +128,29 @@ const outlineView = new OutlineView(
   },
   saved.toc,
 );
+
+const navigation = new NavigationHistory({
+  current: () => active?.location ?? null,
+  goTo: (location) => {
+    if (!active) {
+      return;
+    }
+    userNavigated();
+    active.restore({ location, scale: active.viewer.currentScaleValue });
+    // "updateviewarea" reports the new position only after the next frame.
+    // A second Back before that frame must see the new position.
+    active.location = { ...location };
+  },
+  changed: () => updateHistoryButtons(),
+});
+
+function updateHistoryButtons(): void {
+  ui.back.disabled = !navigation.canGoBack;
+  ui.forward.disabled = !navigation.canGoForward;
+  // The extension sets context keys, so that the Go Back and Go Forward keys
+  // reach this view only when it has a navigation.
+  vscode.postMessage({ type: "history", canGoBack: navigation.canGoBack, canGoForward: navigation.canGoForward });
+}
 
 function currentTarget(): ViewTarget {
   if (pinnedTarget) {
@@ -208,7 +235,7 @@ async function openDocument(message: Extract<HostMessage, { type: "load" }>): Pr
     return;
   }
 
-  const view = new DocView(ui.viewerArea, config.imageResourcesPath, task, pdfDocument, currentTarget(), isReload);
+  const view = new DocView(ui.viewerArea, config.imageResourcesPath, task, pdfDocument, currentTarget(), isReload, navigation);
   staging.view = view;
   attachViewListeners(view);
   const positions = resolveOutlinePositions(pdfDocument, outline);
@@ -485,6 +512,27 @@ function updateScaleSelect(scale: number, presetValue: string | undefined): void
   }
 }
 
+ui.back.addEventListener("click", () => navigation.back());
+ui.forward.addEventListener("click", () => navigation.forward());
+
+// Mouse buttons 4 and 5 (Back, Forward). VS Code does not forward mouse
+// buttons from a webview, so the webview handles them.
+window.addEventListener("mouseup", (event) => {
+  if (event.button === 3 || event.button === 4) {
+    event.preventDefault();
+    if (event.button === 3) {
+      navigation.back();
+    } else {
+      navigation.forward();
+    }
+  }
+});
+window.addEventListener("mousedown", (event) => {
+  if (event.button === 3 || event.button === 4) {
+    event.preventDefault();
+  }
+});
+
 ui.prev.addEventListener("click", () => {
   userNavigated();
   active?.viewer.previousPage();
@@ -501,7 +549,8 @@ ui.page.addEventListener("change", () => {
   const page = Number.parseInt(ui.page.value, 10);
   if (Number.isInteger(page)) {
     userNavigated();
-    active.viewer.currentPageNumber = Math.min(active.numPages, Math.max(1, page));
+    // Through the link service, so that Back returns to the old position.
+    active.linkService.goToPage(Math.min(active.numPages, Math.max(1, page)));
   }
   ui.page.value = String(active.viewer.currentPageNumber);
 });
@@ -717,10 +766,19 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
     case "toggleSidebar":
       setSidebarVisible(!sidebarVisible);
       break;
+    case "navigate":
+      if (message.direction === "back") {
+        navigation.back();
+      } else {
+        navigation.forward();
+      }
+      break;
   }
 });
 
 setSidebarWidth(sidebarWidth);
 setSidebarVisible(sidebarVisible, false);
+ui.back.disabled = true;
+ui.forward.disabled = true;
 workerPromise.catch((error: unknown) => showMessage(`Cannot start the PDF renderer: ${errorText(error)}`, "error"));
 vscode.postMessage({ type: "ready" });
