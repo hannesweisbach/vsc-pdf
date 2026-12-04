@@ -94,14 +94,31 @@ Tests:
 
 ```sh
 npm run fixtures     # builds test/fixtures/*.pdf, needs pdflatex
-CHROME_PATH=/path/to/chrome npm test
+npm test             # CHROME_PATH=/path/to/chrome selects the browser
 ```
 
 - `test/extension.test.mjs` tests the extension host code (watcher events,
   `%%EOF` check, poll, hidden tabs) with a stand-in for the `vscode` module.
 - `test/webview.test.mjs` loads the webview page in Chrome, from a different
   origin than its resources as in VS Code, and checks the reload behaviour.
-  Without `CHROME_PATH` the test uses a Chrome from `~/.cache/puppeteer`.
+  Without `CHROME_PATH` the test uses a Chrome from `~/.cache/puppeteer` or
+  `/usr/bin/google-chrome`.
+
+### GitHub Actions
+
+`.github/workflows/ci.yml` runs the tests and builds the VSIX for every pull
+request and every push to `main`. The VSIX is an artifact of the workflow run.
+
+To publish a version to [Open VSX](https://open-vsx.org):
+
+1. Set `version` in `package.json`, for example `0.1.1`, and merge it to `main`.
+2. Push the tag `v0.1.1`. The `publish` job checks that the tag and the version
+   are the same, and publishes the VSIX of the `build` job.
+
+The `publish` job needs the repository secret `OVSX_PAT`, an Open VSX access
+token for the namespace `cobalt-labs`. To check the token without publishing,
+start the workflow by hand (**Actions → Build and publish → Run workflow**).
+The `verify-token` job then runs `ovsx verify-pat`.
 
 Source layout:
 

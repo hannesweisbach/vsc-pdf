@@ -1,0 +1,88 @@
+name: Build and publish
+
+# build:        every push to main, every pull request, every tag v*.
+#               Runs the tests and stores the VSIX as an artifact of the run.
+# publish:      tags v* only. Publishes the VSIX of the build job to Open VSX.
+# verify-token: manual start only (Actions -> Build and publish -> Run workflow).
+#               Checks that the secret OVSX_PAT can publish to the namespace,
+#               without publishing anything.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # The test PDFs are in the repository, so pdflatex is not needed. The
+      # browser test uses the Google Chrome of the runner image.
+      - name: Test
+        run: npm test
+      - name: Package
+        run: npm run package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vsix
+          path: "*.vsix"
+          if-no-files-found: error
+      - name: Upload the screenshot of the browser test
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-screenshot
+          path: test/screenshot.png
+          if-no-files-found: ignore
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Check that the tag is the version in package.json
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+      - name: Publish to Open VSX
+        run: npx ovsx publish --packagePath *.vsix -p "$OVSX_PAT"
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+
+  verify-token:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Verify the Open VSX token
+        run: npx ovsx verify-pat "$(node -p "require('./package.json').publisher")" -p "$OVSX_PAT"
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}

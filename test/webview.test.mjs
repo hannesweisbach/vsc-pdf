@@ -2,7 +2,7 @@
 // "load" messages like the extension does, and checks the reload behaviour.
 //
 //   npm run build && ./test/make-fixtures.sh
-//   CHROME_PATH=/path/to/chrome npm test
+//   CHROME_PATH=/path/to/chrome npm test    (CHROME_PATH is optional)
 //
 // The page and its resources are served from two origins, as in VS Code,
 // where the webview and the webview resources have different origins.
@@ -35,16 +35,20 @@ function findChrome() {
   if (process.env.CHROME_PATH) {
     return process.env.CHROME_PATH;
   }
+  const candidates = [];
   const base = join(homedir(), ".cache", "puppeteer", "chrome");
   if (existsSync(base)) {
     for (const version of readdirSync(base).sort().reverse()) {
-      const candidate = join(base, version, "chrome-linux64", "chrome");
-      if (existsSync(candidate)) {
-        return candidate;
-      }
+      candidates.push(join(base, version, "chrome-linux64", "chrome"));
     }
   }
-  throw new Error("Set CHROME_PATH to a Chrome or Chromium binary.");
+  // Installed browsers, for example on the GitHub Actions Ubuntu runner.
+  candidates.push("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser");
+  const found = candidates.find((path) => existsSync(path));
+  if (!found) {
+    throw new Error("Set CHROME_PATH to a Chrome or Chromium binary.");
+  }
+  return found;
 }
 
 function listen(handler) {
