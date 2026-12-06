@@ -2,7 +2,7 @@
   "name": "pdf-live",
   "displayName": "PDF Live",
   "description": "PDF viewer based on pdf.js. Shows the table of contents in a sidebar. Reloads the PDF when the file changes and restores the page, zoom and expanded TOC entries.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "hannesweisbach",
   "license": "MIT",
   "private": true,
