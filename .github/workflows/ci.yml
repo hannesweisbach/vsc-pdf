@@ -17,7 +17,7 @@ name: Build and publish
 # Open VSX accepts this workflow as a trusted publisher: the publish-openvsx
 # job gets an OIDC token from GitHub and ovsx exchanges it for a publishing
 # token that is valid for a few minutes. No stored token is necessary. See
-# README.md, "GitHub Actions".
+# DEVELOPMENT.md, "Release".
 #
 # The Visual Studio Marketplace also accepts this workflow as a trusted
 # publisher: vsce exchanges the OIDC token of the publish-marketplace job for a

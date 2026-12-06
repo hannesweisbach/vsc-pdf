@@ -1,0 +1,114 @@
+# Development notes
+
+## Build
+
+Requires Node.js 22 or later. The CI uses Node.js 24.
+
+```sh
+npm install
+npm run build        # or: npm run watch
+```
+
+Press F5 in VS Code to start an Extension Development Host with the extension.
+
+To install a build in VS Code:
+
+```sh
+npm run package
+code --install-extension pdf-live-<version>.vsix
+```
+
+## Tests
+
+```sh
+npm run fixtures     # builds test/fixtures/*.pdf, needs pdflatex
+npm test             # CHROME_PATH=/path/to/chrome selects the browser
+```
+
+- `test/extension.test.mjs` tests the extension host code (watcher events,
+  `%%EOF` check, poll, hidden tabs) with a stand-in for the `vscode` module.
+- `test/webview.test.mjs` loads the webview page in Chrome, from a different
+  origin than its resources as in VS Code, and checks the reload behaviour.
+  Without `CHROME_PATH` the test uses a Chrome from `~/.cache/puppeteer` or
+  `/usr/bin/google-chrome`.
+
+`npm run typecheck` checks the types of the extension and of the webview.
+
+## Source layout
+
+| Path | Content |
+| --- | --- |
+| `src/pdfDocument.ts` | File watcher and change delay |
+| `src/pdfPreview.ts` | One editor panel: reads the file, sends it to the webview |
+| `src/webviewHtml.ts` | Webview HTML and Content Security Policy |
+| `webview/main.ts` | Loading, view swap on reload, toolbar, find, sidebar |
+| `webview/docView.ts` | One pdf.js viewer for one loaded document |
+| `webview/outline.ts` | TOC tree |
+| `webview/history.ts` | Positions for Back and Forward |
+
+The webview uses the legacy build of pdf.js. The modern build calls JavaScript
+functions that older Electron versions of VS Code do not have.
+
+## How the reload works
+
+1. A file system watcher reports a change of the PDF. While the editor tab is
+   visible, the extension also compares the modification time and size of the
+   file once per second. This check finds changes that the watcher does not
+   report, for example when the system limit of inotify instances is reached.
+2. After `reloadDelay` ms without a further change, the extension reads the
+   file.
+3. If the file does not end with `%%EOF`, a tool (for example pdfLaTeX) is most
+   likely still writing it. The extension reads the file again every 250 ms,
+   for at most 5 s.
+4. If the content is identical to the content on screen, nothing happens.
+5. The webview opens the new document in a second, hidden view, sets the zoom
+   and scroll position of the current view, and waits until the visible pages
+   are rendered. Then it replaces the old view with the new one. There is no
+   frame with blank pages.
+6. The TOC is built again. An entry is identified by its title and the titles
+   of its parents, so an entry stays expanded when text is added before it.
+
+A tab in the background does not reload. It reloads when it becomes visible.
+
+## Release
+
+`.github/workflows/ci.yml` runs the tests and builds the VSIX for every pull
+request, every push to `main` and every tag `v*`. The VSIX is an artifact of
+the workflow run.
+
+To publish a version to the Visual Studio Marketplace and to Open VSX:
+
+1. Set the version, for example `npm version 0.1.1 --no-git-tag-version`. This
+   changes `package.json` and `package-lock.json`. Merge it to `main`.
+2. Push the tag `v0.1.1`. The jobs `publish-openvsx` (Open VSX) and
+   `publish-marketplace` (Visual Studio Marketplace) check that the tag and
+   the version are the same, and publish the VSIX of the `build` job.
+
+A tag with `rc` in its name, for example `v0.1.1rc1`, is a release candidate.
+For such a tag only the `build` job runs: the VSIX is an artifact of the run,
+and nothing is published.
+
+The two publish jobs are independent. If one of them fails, correct the cause
+and use **Re-run failed jobs**. A re-run uses the workflow file of the tagged
+commit: if `ci.yml` must change, release a new version.
+
+### Trusted publishing
+
+Both publish jobs use trusted publishing: the job gets an OIDC token from
+GitHub, and `ovsx` or `vsce` exchanges it for a publishing token that is valid
+for a few minutes. No stored token is necessary.
+
+| | Open VSX | Visual Studio Marketplace |
+| --- | --- | --- |
+| Job | `publish-openvsx` | `publish-marketplace` |
+| GitHub environment | `open-vsx` | `vs-marketplace` |
+| Registration | open-vsx.org, **Settings → Trusted Publishers**, extension `hannesweisbach.pdf-live` | marketplace.visualstudio.com/manage, publisher `hannesweisbach`, **Trusted Publishing** |
+
+Both registrations name the owner `hannesweisbach`, the repository `vsc-pdf`,
+the workflow `ci.yml` and the environment of the job. If the workflow file or
+an environment is renamed, change the registration.
+
+Each environment (**Settings → Environments**) allows only the tag pattern
+`v*` under **Deployment branches and tags**, with **Allow administrators to
+bypass configured protection rules** turned off. Thus only a tag `v*` can get
+a token that the registries accept, also if a branch changes the workflow.
