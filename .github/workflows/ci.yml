@@ -3,17 +3,31 @@ name: Build and publish
 # build:   every push to main, every pull request, every tag v*, and a manual
 #          start (Actions -> Build and publish -> Run workflow).
 #          Runs the tests and stores the VSIX as an artifact of the run.
-# publish: tags v* only. Publishes the VSIX of the build job to Open VSX.
+# publish-openvsx:
+#          tags v* only. Publishes the VSIX of the build job to Open VSX.
+# publish-marketplace:
+#          tags v* only. Publishes the VSIX of the build job to the Visual
+#          Studio Marketplace.
 #          A tag with "rc" in its name (for example v0.1.0rc1) is a release
 #          candidate: only the build job runs, and nothing is published.
 #
-# Open VSX accepts this workflow as a trusted publisher: the publish job gets
-# an OIDC token from GitHub and ovsx exchanges it for a publishing token that
-# is valid for a few minutes. No stored token is necessary. See README.md,
-# "GitHub Actions".
+# The two publish jobs are independent: if one fails, the other still
+# publishes. To publish again to only one of them, use "Re-run failed jobs".
 #
-# The publish job can publish, so it does not use the npm cache: a cache entry
-# written by another run cannot change the code that it runs.
+# Open VSX accepts this workflow as a trusted publisher: the publish-openvsx
+# job gets an OIDC token from GitHub and ovsx exchanges it for a publishing
+# token that is valid for a few minutes. No stored token is necessary. See
+# README.md, "GitHub Actions".
+#
+# The Visual Studio Marketplace also accepts this workflow as a trusted
+# publisher: vsce exchanges the OIDC token of the publish-marketplace job for a
+# Marketplace credential that is valid for 15 minutes. The trusted publishing
+# policy of the publisher hannesweisbach names this workflow and the
+# environment vs-marketplace. No token is necessary, also for the first
+# release.
+#
+# The publish jobs can publish, so they do not use the npm cache: a cache entry
+# written by another run cannot change the code that they run.
 
 on:
   push:
@@ -54,7 +68,7 @@ jobs:
           path: test/screenshot.png
           if-no-files-found: ignore
 
-  publish:
+  publish-openvsx:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'rc')
     needs: build
     runs-on: ubuntu-latest
@@ -84,3 +98,34 @@ jobs:
       # fail.
       - name: Publish to Open VSX
         run: npx ovsx publish --packagePath *.vsix --trusted-publishing
+
+  publish-marketplace:
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'rc')
+    needs: build
+    runs-on: ubuntu-latest
+    # The trusted publishing policy on marketplace.visualstudio.com names this
+    # environment. A deployment rule of the environment allows only the tags v*.
+    environment: vs-marketplace
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Check that the tag is the version in package.json
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsix
+      # --oidc gets an OIDC token from GitHub and exchanges it for a Marketplace
+      # credential. It needs @vscode/vsce 4.x, which package-lock.json selects.
+      - name: Publish to the Visual Studio Marketplace
+        run: npx vsce publish --packagePath *.vsix --oidc
