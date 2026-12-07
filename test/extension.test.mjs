@@ -38,6 +38,7 @@ class Uri {
   constructor(path) {
     this.scheme = "file";
     this.path = path;
+    this.fragment = "";
   }
   static file(path) {
     return new Uri(path);
@@ -54,11 +55,17 @@ class Uri {
     uri.scheme = text.split(":")[0];
     return uri;
   }
+  with({ fragment }) {
+    const uri = new Uri(this.path);
+    uri.scheme = this.scheme;
+    uri.fragment = fragment ?? this.fragment;
+    return uri;
+  }
   get fsPath() {
     return this.path;
   }
   toString() {
-    return `${this.scheme}://${this.path}`;
+    return `${this.scheme}://${this.path}${this.fragment ? `#${this.fragment}` : ""}`;
   }
 }
 
@@ -109,12 +116,21 @@ const vscode = {
     },
     getConfiguration: () => ({ get: (key, fallback) => (key === "reloadDelay" ? RELOAD_DELAY : fallback) }),
   },
-  window: {},
+  TabInputCustom: class {
+    constructor(uri, viewType) {
+      this.uri = uri;
+      this.viewType = viewType;
+    }
+  },
+  window: { tabGroups: { all: [] } },
   env: {},
   commands: {
     calls: [],
-    async executeCommand(...args) {
-      vscode.commands.calls.push(args);
+    /** Stand-ins for VS Code commands, by command ID. */
+    handlers: new Map(),
+    async executeCommand(id, ...args) {
+      vscode.commands.calls.push([id, ...args]);
+      return vscode.commands.handlers.get(id)?.(...args);
     },
   },
 };
@@ -141,13 +157,17 @@ function requireBuiltin(id) {
   throw new Error(`unexpected require(${id})`);
 }
 
-function createPanel() {
+function createPanel({ viewColumn = 1, active = true } = {}) {
   const viewState = new EventEmitter();
   const disposed = new EventEmitter();
   const received = new EventEmitter();
   const panel = {
     visible: true,
-    active: true,
+    active,
+    viewColumn,
+    disposed: false,
+    /** Arguments of the calls of reveal(). */
+    revealed: [],
     webview: {
       options: {},
       html: "",
@@ -167,7 +187,15 @@ function createPanel() {
       panel.visible = visible;
       viewState.fire({ webviewPanel: panel });
     },
-    dispose: () => disposed.fire(),
+    reveal(column, preserveFocus) {
+      panel.revealed.push({ column, preserveFocus });
+    },
+    dispose() {
+      if (!panel.disposed) {
+        panel.disposed = true;
+        disposed.fire();
+      }
+    },
   };
   return panel;
 }
@@ -322,5 +350,119 @@ test("extension host", async (t) => {
     rmSync(file);
     fireWatcher("delete");
     await waitFor(() => posted.some((m) => m.type === "fileDeleted"), 1000, "fileDeleted");
+  });
+});
+
+test("links with a fragment", async (t) => {
+  const { PdfEditorProvider } = await loadModule();
+  const folder = mkdtempSync(join(tmpdir(), "pdf-live-test-"));
+  const file = join(folder, "doc.pdf");
+  writeFileSync(file, pdfA);
+  const fileUri = Uri.file(file);
+  const provider = new PdfEditorProvider(Uri.file(root));
+
+  /** Editors that the stand-in for "vscode.openWith" opened. */
+  const opened = [];
+  const openWith = async (uri, viewType, options) => {
+    // As VS Code: a new editor in the group options.viewColumn.
+    const document = provider.openCustomDocument(uri);
+    const panel = createPanel({ viewColumn: options.viewColumn });
+    provider.resolveCustomEditor(document, panel);
+    opened.push({ uri, viewType, options, document, panel });
+  };
+  vscode.commands.handlers.set("vscode.openWith", openWith);
+
+  /** Opens a link as VS Code does: a document and an editor in a group. */
+  const openLink = (fragment, panelOptions) => {
+    const watcherCount = watchers.length;
+    const document = provider.openCustomDocument(fileUri.with({ fragment }));
+    assert.equal(document.uri.fragment, fragment);
+    assert.equal(watchers.length, watcherCount, "the document of the link does not watch the file");
+    const panel = createPanel(panelOptions);
+    provider.resolveCustomEditor(document, panel);
+    return { document, panel };
+  };
+  const linkClosed = (link) => waitFor(() => link.panel.disposed, 1000, "the editor of the link closes");
+
+  t.after(() => {
+    vscode.commands.handlers.delete("vscode.openWith");
+    vscode.window.tabGroups.all = [];
+    for (const editor of opened) {
+      editor.panel.dispose();
+      editor.document.dispose();
+    }
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  await t.test("a link to a file that is not open opens an editor of the file", async () => {
+    // A link opens a preview editor (title in italics).
+    vscode.window.tabGroups.all = [
+      {
+        viewColumn: 1,
+        tabs: [{ input: new vscode.TabInputCustom(fileUri.with({ fragment: "page=5" }), "pdfLive.viewer"), isPreview: true }],
+      },
+    ];
+    const link = openLink("page=5");
+    await linkClosed(link);
+    assert.equal(link.panel.webview.html, "", "the editor of the link shows no page");
+
+    assert.equal(opened.length, 1);
+    const { uri, viewType, options, panel } = opened[0];
+    assert.equal(uri.toString(), fileUri.toString(), "the new editor has no fragment");
+    assert.equal(viewType, "pdfLive.viewer");
+    assert.deepEqual(options, { viewColumn: 1, preserveFocus: false, preview: true });
+
+    panel.receive({ type: "ready" });
+    await waitFor(() => panel.webview.posted.some((m) => m.type === "load"), 1000, "load");
+    // The fragment goes before the first load, so that the webview shows its
+    // target in place of the saved position.
+    assert.deepEqual(
+      panel.webview.posted.map((m) => m.type),
+      ["showFragment", "load"],
+    );
+    assert.deepEqual(panel.webview.posted[0], { type: "showFragment", fragment: "page=5" });
+    vscode.window.tabGroups.all = [];
+  });
+
+  await t.test("a link to a file that is open in the group goes to that editor", async () => {
+    const editor = opened[0].panel;
+    const link = openLink("nameddest=chapter.4");
+    await linkClosed(link);
+    assert.equal(opened.length, 1, "no new editor");
+    assert.deepEqual(editor.webview.posted.at(-1), { type: "showFragment", fragment: "nameddest=chapter.4" });
+    assert.deepEqual(editor.revealed, [{ column: 1, preserveFocus: false }]);
+  });
+
+  await t.test("a link in another group opens an editor in that group", async () => {
+    // An editor in the background (not active) does not take the focus.
+    const link = openLink("page=2", { viewColumn: 2, active: false });
+    await linkClosed(link);
+    assert.equal(opened.length, 2);
+    assert.equal(opened[1].uri.toString(), fileUri.toString());
+    assert.deepEqual(opened[1].options, { viewColumn: 2, preserveFocus: true, preview: false });
+  });
+
+  await t.test("an editor that VS Code shows in place of a new one gets the fragment", async () => {
+    // With the setting "workbench.editor.revealIfOpen", VS Code activates the
+    // editor in group 1 for a link in group 3.
+    vscode.commands.handlers.set("vscode.openWith", async () => {
+      opened[0].panel.active = true;
+      opened[1].panel.active = false;
+    });
+    const link = openLink("search=Chapter&phrase=true", { viewColumn: 3 });
+    await linkClosed(link);
+    vscode.commands.handlers.set("vscode.openWith", openWith);
+    assert.equal(opened.length, 2, "no new editor");
+    assert.deepEqual(opened[0].panel.webview.posted.at(-1), { type: "showFragment", fragment: "search=Chapter&phrase=true" });
+    assert.equal(opened[1].panel.webview.posted.filter((m) => m.type === "showFragment").length, 0);
+
+    // The fragment was used and does not go to the next editor of the file.
+    await openWith(fileUri, "pdfLive.viewer", { viewColumn: 4 });
+    opened[2].panel.receive({ type: "ready" });
+    await waitFor(() => opened[2].panel.webview.posted.some((m) => m.type === "load"), 1000, "load");
+    assert.deepEqual(
+      opened[2].panel.webview.posted.map((m) => m.type),
+      ["load"],
+    );
   });
 });

@@ -23,6 +23,20 @@ interface VisiblePages {
 }
 
 /**
+ * PDFLinkService that keeps the promise of the last jump to a destination.
+ * setHash() starts such a jump for a named or explicit destination, but does
+ * not return the promise.
+ */
+class LinkService extends PDFLinkService {
+  lastJump: Promise<void> = Promise.resolve();
+
+  override goToDestination(dest: Parameters<PDFLinkService["goToDestination"]>[0]): Promise<void> {
+    this.lastJump = super.goToDestination(dest);
+    return this.lastJump;
+  }
+}
+
+/**
  * One pdf.js viewer for one loaded document, in its own scroll container.
  * A reload creates a second DocView, renders it hidden behind the current
  * one, and then swaps the two (see main.ts).
@@ -30,7 +44,7 @@ interface VisiblePages {
 export class DocView {
   readonly container: HTMLDivElement;
   readonly eventBus = new EventBus();
-  readonly linkService: PDFLinkService;
+  readonly linkService: LinkService;
   readonly findController: PDFFindController;
   readonly viewer: PDFViewer;
   /** Last location from "updateviewarea". */
@@ -39,8 +53,13 @@ export class DocView {
   userInteracted = false;
 
   private readonly pagesInit: Promise<void>;
+  private readonly initialPosition: Promise<void>;
   private destroyed = false;
 
+  /**
+   * @param initialFragment A URL fragment, see showFragment(). The view shows
+   *   its target in place of the location in `initialTarget`.
+   */
   constructor(
     parent: HTMLElement,
     imageResourcesPath: string,
@@ -49,6 +68,7 @@ export class DocView {
     initialTarget: ViewTarget,
     staging: boolean,
     history: NavigationHistory,
+    initialFragment: string | null = null,
   ) {
     this.container = document.createElement("div");
     this.container.className = "pr-viewer-container";
@@ -59,7 +79,7 @@ export class DocView {
     this.container.append(viewerElement);
     parent.append(this.container);
 
-    this.linkService = new PDFLinkService({
+    this.linkService = new LinkService({
       eventBus: this.eventBus,
       externalLinkTarget: LinkTarget.BLANK,
       externalLinkRel: "noopener noreferrer nofollow",
@@ -80,8 +100,6 @@ export class DocView {
       imageResourcesPath,
     });
     this.linkService.setViewer(this.viewer);
-    // PDFLinkService records the position before each jump in the history.
-    this.linkService.setHistory(history);
 
     this.eventBus.on("updateviewarea", (event: { location: ViewLocation }) => {
       const { pageNumber, left, top } = event.location;
@@ -91,16 +109,29 @@ export class DocView {
     // pdf.js creates all page elements before "pagesinit" and starts to render
     // after it. Restoring the zoom and scroll position here means that the
     // first pages rendered are the right ones.
+    let jump: Promise<void> = Promise.resolve();
     this.pagesInit = new Promise((resolve) => {
       this.eventBus.on(
         "pagesinit",
         () => {
           this.restore(initialTarget);
+          if (initialFragment !== null) {
+            jump = this.showFragment(initialFragment);
+          }
           resolve();
         },
         { once: true },
       );
     });
+    this.initialPosition = this.pagesInit.then(() => jump);
+    // PDFLinkService records the position before each jump in the history.
+    // The jump to the initial fragment replaces the initial position, as in a
+    // browser that opens a URL with a fragment, so it is not recorded.
+    if (initialFragment === null) {
+      this.linkService.setHistory(history);
+    } else {
+      void this.initialPosition.then(() => this.linkService.setHistory(history));
+    }
 
     for (const type of ["wheel", "keydown", "pointerdown", "touchstart"]) {
       this.container.addEventListener(type, () => (this.userInteracted = true), { passive: true });
@@ -139,9 +170,36 @@ export class DocView {
     }
   }
 
+  /**
+   * Shows the target of a URL fragment as the pdf.js viewer does for
+   * "file.pdf#fragment", for example "page=5&zoom=150", "nameddest=intro" or
+   * a named destination. For the parameters "search" and "pagemode",
+   * setHash() only sends the events "findfromurlhash" and "pagemode", which
+   * main.ts handles. Resolves when the view is at the target and `location`
+   * is up to date.
+   */
+  async showFragment(fragment: string): Promise<void> {
+    this.linkService.setHash(fragment);
+    // The jump fails if the document is destroyed while pdf.js looks up a
+    // named destination.
+    await this.linkService.lastJump.catch(() => undefined);
+    if (!this.destroyed) {
+      // Report the new location now, not after the next scroll event.
+      this.viewer.update();
+    }
+  }
+
   /** Resolves when pdf.js created the page elements. */
   whenPagesInitialized(): Promise<void> {
     return this.pagesInit;
+  }
+
+  /**
+   * Resolves when the view shows its initial position: after "pagesinit",
+   * and with an initial fragment, after the jump to its target.
+   */
+  whenAtInitialPosition(): Promise<void> {
+    return this.initialPosition;
   }
 
   /**

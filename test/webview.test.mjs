@@ -367,14 +367,16 @@ test("webview", async (t) => {
     assert.match(text, /^\d+ of \d+$/);
   });
 
+  /** True if two snapshots show the same page at the same scroll position. */
+  const near = (a, b) => {
+    const ok = a.page === b.page && Math.abs(a.scrollTop - b.scrollTop) <= 1;
+    if (!ok) {
+      console.log(`position: page ${a.page} scrollTop ${a.scrollTop}, expected page ${b.page} scrollTop ${b.scrollTop}`);
+    }
+    return ok;
+  };
+
   await t.test("Back and Forward after a link in the document", async () => {
-    const near = (a, b) => {
-      const ok = a.page === b.page && Math.abs(a.scrollTop - b.scrollTop) <= 1;
-      if (!ok) {
-        console.log(`position: page ${a.page} scrollTop ${a.scrollTop}, expected page ${b.page} scrollTop ${b.scrollTop}`);
-      }
-      return ok;
-    };
     await page.fill("#pr-page", "1");
     await page.press("#pr-page", "Enter");
     await settle(600);
@@ -449,6 +451,145 @@ test("webview", async (t) => {
     assert.equal(after.page, reference.page);
     assert.equal(after.scale, "page-width");
     assert.deepEqual(after.expanded, reference.expanded);
+  });
+
+  /** Sends a link fragment as the extension does, see PdfEditorProvider. */
+  const showFragment = (fragment) =>
+    page.evaluate((fragment) => window.postMessage({ type: "showFragment", fragment }, "*"), fragment);
+  /** The position that the webview stores with setState(). */
+  const savedLocation = () => page.evaluate(() => window.__state.location);
+
+  let chapter4;
+  await t.test("link fragment: page and zoom", async () => {
+    await page.selectOption("#pr-scale", "page-width");
+    await clickLabel("Chapter 1");
+    await settle(600);
+    const start = await snapshot();
+
+    await showFragment("page=5");
+    await settle(600);
+    assert.equal((await snapshot()).page, "5");
+    await page.click("#pr-back");
+    await settle(600);
+    assert.ok(near(await snapshot(), start), "Back returns to the position before the link");
+
+    await showFragment("page=7&zoom=200");
+    await settle(600);
+    let s = await snapshot();
+    assert.equal(s.page, "7");
+    assert.equal(s.scale, "2");
+
+    await showFragment("zoom=page-fit");
+    await settle(600);
+    s = await snapshot();
+    assert.equal(s.page, "7", "zoom without page stays on the page");
+    assert.equal(s.scale, "page-fit");
+
+    // Zoom 100 %, the top of the view at y = 300 (PDF coordinates) of page 3.
+    await showFragment("page=3&zoom=100,0,300");
+    await settle(600);
+    s = await snapshot();
+    assert.equal(s.page, "3");
+    assert.equal(s.scale, "1");
+    const location = await savedLocation();
+    assert.equal(location.pageNumber, 3);
+    assert.ok(Math.abs(location.top - 300) <= 1, `top ${location.top}`);
+
+    await showFragment("page=2&zoom=FitH,500");
+    await settle(600);
+    s = await snapshot();
+    assert.equal(s.page, "2");
+    assert.equal(s.scale, "page-width");
+  });
+
+  await t.test("link fragment: named and explicit destinations", async () => {
+    await page.selectOption("#pr-scale", "page-width");
+    await clickLabel("Chapter 4");
+    await settle(600);
+    chapter4 = await snapshot();
+
+    for (const fragment of ["nameddest=chapter.4", "chapter.4", "page=2&nameddest=chapter.4"]) {
+      await showFragment("page=1");
+      await settle(600);
+      assert.equal((await snapshot()).page, "1");
+      await showFragment(fragment);
+      await settle(600);
+      assert.ok(near(await snapshot(), chapter4), fragment);
+    }
+
+    // Explicit destination: page index 1 (page 2), fit the page.
+    await showFragment('[1,{"name":"Fit"}]');
+    await settle(600);
+    const s = await snapshot();
+    assert.equal(s.page, "2");
+    assert.equal(s.scale, "page-fit");
+  });
+
+  /**
+   * The find result "<current> of <total>", after `changed(arg)` is true in
+   * the page and the text has not changed for 300 ms. pdf.js increases the
+   * total while it searches the pages.
+   */
+  async function findResult(changed, arg = null) {
+    await page.waitForFunction(changed, arg, { timeout: 5000 });
+    let last = null;
+    for (let i = 0; i < 30; i++) {
+      const text = await page.textContent("#pr-find-result");
+      if (text === last) {
+        const [, current, total] = text.match(/^(\d+) of (\d+)$/).map(Number);
+        return { text, current, total };
+      }
+      last = text;
+      await settle(300);
+    }
+    assert.fail(`the find result does not settle: ${last}`);
+  }
+
+  await t.test("link fragment: search and pagemode", async () => {
+    await showFragment("search=Subsection 5.2.1&phrase=true");
+    const phrase = await findResult(() => / of /.test(document.getElementById("pr-find-result").textContent));
+    assert.equal(await page.inputValue("#pr-find"), "Subsection 5.2.1");
+    assert.equal(phrase.text, "1 of 2", "the heading and its line in the table of contents");
+
+    // Without phrase=true, each word is found.
+    await showFragment("search=Subsection 5.2.1");
+    const words = await findResult(() => !/ of 2$/.test(document.getElementById("pr-find-result").textContent));
+    assert.ok(words.total > phrase.total, words.text);
+
+    // Enter in the find field goes to the next match of the same words. pdf.js
+    // starts the search on the current page, so the first match shown is not
+    // necessarily match 1.
+    await page.press("#pr-find", "Enter");
+    const next = await findResult((text) => document.getElementById("pr-find-result").textContent !== text, words.text);
+    assert.equal(next.text, `${(words.current % words.total) + 1} of ${words.total}`);
+    await page.press("#pr-find", "Escape");
+
+    await showFragment("pagemode=none");
+    assert.equal((await snapshot()).sidebarHidden, true);
+    await showFragment("pagemode=thumbs");
+    assert.equal((await snapshot()).sidebarHidden, true, "no thumbnails: no change");
+    await showFragment("pagemode=bookmarks");
+    assert.equal((await snapshot()).sidebarHidden, false);
+  });
+
+  await t.test("a link fragment replaces the saved position when the webview opens", async () => {
+    // The saved state has the zoom page-width and a position on page 2.
+    await page.selectOption("#pr-scale", "page-width");
+    await settle(600);
+    assert.equal((await savedLocation()).pageNumber, 2);
+    await page.reload();
+    await showFragment("nameddest=chapter.4");
+    await load(pdfA, false);
+    await page.waitForFunction(() => document.querySelector(".pr-toc-page")?.textContent !== "");
+    await settle(800);
+    assert.ok(near(await snapshot(), chapter4), "the view shows the target of the fragment");
+    assert.equal(await page.isEnabled("#pr-back"), false, "the jump to the initial fragment is not in the history");
+
+    // A reload keeps the position of the target.
+    await load(pdfB, true);
+    await settle();
+    const after = await snapshot();
+    assert.equal(after.page, chapter4.page);
   });
 
   await t.test("no errors in the console", () => {

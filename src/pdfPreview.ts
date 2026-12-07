@@ -48,6 +48,8 @@ export class PdfPreview {
   readonly onDidChangeHistory = this.onDidChangeHistoryEmitter.event;
   history: HistoryState = { canGoBack: false, canGoForward: false };
   private ready = false;
+  /** A link fragment that arrived before the webview was ready. */
+  private fragment: string | undefined;
 
   /** A change arrived while the panel was hidden. */
   private reloadPending = false;
@@ -70,8 +72,8 @@ export class PdfPreview {
 
   constructor(
     private readonly extensionUri: vscode.Uri,
-    private readonly document: PdfDocument,
-    private readonly panel: vscode.WebviewPanel,
+    readonly document: PdfDocument,
+    readonly panel: vscode.WebviewPanel,
   ) {
     const webviewRoot = vscode.Uri.joinPath(extensionUri, "dist", "webview");
     panel.webview.options = { enableScripts: true, localResourceRoots: [webviewRoot] };
@@ -110,6 +112,18 @@ export class PdfPreview {
     this.post({ type: "navigate", direction });
   }
 
+  /**
+   * Shows the target of a link fragment, for example "page=5". See
+   * PdfEditorProvider for links that VS Code opens.
+   */
+  showFragment(fragment: string): void {
+    if (this.ready) {
+      this.post({ type: "showFragment", fragment });
+    } else {
+      this.fragment = fragment;
+    }
+  }
+
   private dispose(): void {
     this.disposed = true;
     clearTimeout(this.retryTimer);
@@ -130,6 +144,11 @@ export class PdfPreview {
     switch (message.type) {
       case "ready":
         this.ready = true;
+        if (this.fragment !== undefined) {
+          // Before the first load, so that the target replaces the saved position.
+          this.post({ type: "showFragment", fragment: this.fragment });
+          this.fragment = undefined;
+        }
         await this.load("initial");
         break;
       case "loaded":
