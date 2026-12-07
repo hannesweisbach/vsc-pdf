@@ -33,7 +33,8 @@ type HostMessage =
   | { type: "fileDeleted" }
   | { type: "error"; message: string }
   | { type: "toggleSidebar" }
-  | { type: "navigate"; direction: "back" | "forward" };
+  | { type: "navigate"; direction: "back" | "forward" }
+  | { type: "showFragment"; fragment: string };
 
 declare function acquireVsCodeApi(): {
   postMessage(message: unknown): void;
@@ -109,6 +110,9 @@ let loadGeneration = 0;
  */
 let pinnedTarget: ViewTarget | null =
   saved.location || saved.scale ? { location: saved.location ?? null, scale: saved.scale ?? config.defaultZoom } : null;
+
+/** A link fragment that arrived before a document was shown. See showFragment(). */
+let pendingFragment: string | null = null;
 
 let sidebarVisible = saved.sidebarVisible ?? true;
 let sidebarWidth = saved.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
@@ -235,7 +239,15 @@ async function openDocument(message: Extract<HostMessage, { type: "load" }>): Pr
     return;
   }
 
-  const view = new DocView(ui.viewerArea, config.imageResourcesPath, task, pdfDocument, currentTarget(), isReload, navigation);
+  let initialTarget = currentTarget();
+  const fragment = isReload ? null : pendingFragment;
+  if (fragment !== null) {
+    // The link target replaces the saved position.
+    pendingFragment = null;
+    userNavigated();
+    initialTarget = { location: null, scale: initialTarget.scale };
+  }
+  const view = new DocView(ui.viewerArea, config.imageResourcesPath, task, pdfDocument, initialTarget, isReload, navigation, fragment);
   staging.view = view;
   attachViewListeners(view);
   const positions = resolveOutlinePositions(pdfDocument, outline);
@@ -263,8 +275,10 @@ async function openDocument(message: Extract<HostMessage, { type: "load" }>): Pr
   } else {
     swapIn(view, outline, null);
     void positions.then((p) => outlineView.setPositions(outline, p)).then(() => updateCurrentOutlineItem());
-    // On the first load, pages after page 1 get their real size later.
-    void view.whenAllPagesLoaded().then(() => {
+    // On the first load, pages after page 1 get their real size later. Wait
+    // also for the jump to a link fragment, so that `currentTarget()` is the
+    // location of its target.
+    void Promise.all([view.whenAllPagesLoaded(), view.whenAtInitialPosition()]).then(() => {
       if (view === active && !view.userInteracted) {
         view.restore(currentTarget());
       }
@@ -348,6 +362,18 @@ function attachViewListeners(view: DocView): void {
       showFindResult(event.state, event.matchesCount);
     }
   });
+  // PDFLinkService.setHash() sends these events for the parameters "search"
+  // and "pagemode" of a fragment.
+  bus.on("findfromurlhash", (event: { query: string | string[] | null }) => {
+    if (view === active) {
+      findFromFragment(event.query);
+    }
+  });
+  bus.on("pagemode", (event: { mode: string }) => {
+    if (view === active) {
+      setPageMode(event.mode);
+    }
+  });
   for (const type of ["wheel", "keydown", "pointerdown", "touchstart"]) {
     view.container.addEventListener(
       type,
@@ -368,6 +394,46 @@ function requestPassword(incorrect: boolean): Promise<string | null> {
     passwordResolver = resolve;
     vscode.postMessage({ type: "passwordRequest", incorrect });
   });
+}
+
+// ------------------------------------------------------------------ link fragments
+
+/**
+ * Shows the target of a link to this file, for example "file.pdf#page=5".
+ * The extension sends the fragment without the "#". If no document is shown
+ * yet, the first load shows the target in place of the saved position.
+ */
+function showFragment(fragment: string): void {
+  if (!active) {
+    pendingFragment = fragment;
+    return;
+  }
+  userNavigated();
+  // Back returns to the position before the link, as for a link in the PDF.
+  navigation.pushCurrentPosition();
+  void active.showFragment(fragment);
+}
+
+/** Parameter "search" of a fragment: the words, or one phrase with "phrase=true". */
+function findFromFragment(query: string | string[] | null): void {
+  if (!query || query.length === 0) {
+    return;
+  }
+  ui.find.value = typeof query === "string" ? query : query.join(" ");
+  fragmentQuery = query;
+  find(false, false);
+}
+
+/**
+ * Parameter "pagemode" of a fragment. The sidebar shows only the TOC, so the
+ * values "thumbs", "attachments" and "layers" have no effect.
+ */
+function setPageMode(mode: string): void {
+  if (mode === "bookmarks" || mode === "outline") {
+    setSidebarVisible(true);
+  } else if (mode === "none") {
+    setSidebarVisible(false);
+  }
 }
 
 // ------------------------------------------------------------------ TOC
@@ -601,11 +667,17 @@ interface MatchesCount {
   total: number;
 }
 
+/**
+ * The query of a "search" fragment. A list of words finds each word. Enter in
+ * the find field repeats this query until the text in the field changes.
+ */
+let fragmentQuery: string | string[] | null = null;
+
 function find(again: boolean, findPrevious: boolean): void {
   if (!active) {
     return;
   }
-  const query = ui.find.value;
+  const query = fragmentQuery ?? ui.find.value;
   if (!query) {
     active.eventBus.dispatch("findbarclose", { source: null });
     resetFind();
@@ -641,7 +713,10 @@ function resetFind(): void {
   ui.findResult.textContent = "";
 }
 
-ui.find.addEventListener("input", () => find(false, false));
+ui.find.addEventListener("input", () => {
+  fragmentQuery = null;
+  find(false, false);
+});
 ui.find.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();
@@ -772,6 +847,9 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
       } else {
         navigation.forward();
       }
+      break;
+    case "showFragment":
+      showFragment(message.fragment);
       break;
   }
 });

@@ -11,8 +11,8 @@ A PDF viewer for VS Code, based on [pdf.js](https://mozilla.github.io/pdf.js/).
 
 Other functions: page numbers in the TOC, a mark on the TOC entry of the
 section in view, page navigation, Back and Forward, zoom (toolbar, Ctrl + mouse
-wheel), find (Ctrl+F, Enter, Shift+Enter), links in the PDF, password-protected
-files, a resizable sidebar.
+wheel), find (Ctrl+F, Enter, Shift+Enter), links in the PDF, links to a page of
+the PDF (`file.pdf#page=5`), password-protected files, a resizable sidebar.
 
 ## Install
 
@@ -43,8 +43,10 @@ extension. To select the viewer:
 
 ## Back and Forward
 
-Before a jump to a link target in the PDF, to a TOC entry or to a typed page
-number, the viewer records the current position. To return to it, use one of:
+Before a jump to a link target in the PDF, to a TOC entry, to a typed page
+number or to the target of a link to the PDF (see
+[Links to a page](#links-to-a-page)), the viewer records the current position.
+To return to it, use one of:
 
 - the arrow buttons in the toolbar,
 - the Back and Forward buttons of the mouse,
@@ -54,6 +56,47 @@ number, the viewer records the current position. To return to it, use one of:
 The keys apply to the PDF only while it has a position to return to. Otherwise
 they run the VS Code commands Go Back and Go Forward. The history stays when
 the PDF is reloaded.
+
+## Links to a page
+
+A link to a PDF file can select a position in the file with a fragment after
+`#`, for example in a Markdown file:
+
+```markdown
+[Timing diagram](docs/datasheet.pdf#page=12)
+[Chapter 4](build/thesis.pdf#nameddest=chapter.4)
+```
+
+When VS Code opens such a link (for example from the Markdown editor, from the
+Markdown preview or with the command `vscode.open`), the viewer shows the
+target:
+
+- If the PDF is open in the editor group, that editor shows the target. Back
+  returns to the previous position.
+- Otherwise VS Code opens the PDF at the target. The saved position of the file
+  is not used.
+
+The viewer accepts the fragments of the pdf.js viewer. To use several
+parameters, join them with `&`, for example `#page=5&zoom=150`.
+
+| Fragment | Target |
+| --- | --- |
+| `page=5` | Page 5. |
+| `zoom=150` | Zoom 150 %. The values `auto`, `page-width`, `page-fit` and `page-actual` are also possible. |
+| `zoom=150,72,700` | Zoom 150 %, with the point x = 72, y = 700 at the top left corner of the view. |
+| `zoom=Fit` or `zoom=FitB` | The full page. |
+| `zoom=FitH,700` or `zoom=FitBH,700` | The page width, with y = 700 at the top edge of the view. |
+| `zoom=FitV,72` or `zoom=FitBV,72` | The page height, with x = 72 at the left edge of the view. |
+| `zoom=FitR,72,100,300,400` | The rectangle with left = 72, bottom = 100, right = 300 and top = 400. |
+| `nameddest=chapter.4` | The named destination `chapter.4`. The LaTeX package hyperref makes destinations such as `chapter.4`, `section.2.3` and `page.7`. `\hypertarget{name}{text}` makes the destination `name`. |
+| `chapter.4` | The same as `nameddest=chapter.4`. |
+| `[4,{"name":"Fit"}]` | An explicit destination in JSON. The first value is the page index, which starts at 0. |
+| `search=word1 word2` | Finds each word and marks all matches. A space can also be written as `+` or `%20`. |
+| `search=word1 word2&phrase=true` | Finds the phrase "word1 word2". |
+| `pagemode=bookmarks` | Shows the sidebar with the TOC. `pagemode=none` hides the sidebar. The values `thumbs`, `attachments` and `layers` have no effect, because the sidebar shows only the TOC. |
+
+Coordinates are in PDF units (1/72 inch), with the origin at the bottom left
+corner of the page. Without `page`, `zoom` applies to the page on screen.
 
 ## Reload
 
@@ -86,6 +129,8 @@ Contents**, **PDF Live: Go Back**, **PDF Live: Go Forward**.
 ## Limitations
 
 - No thumbnails, no printing, no saving of form fields or annotations.
+- A link in a PDF to a local file, for example `\href{other.pdf#page=3}{text}`
+  in LaTeX, has no effect.
 - JavaScript in PDF files is not executed.
 - CMYK images with ICC profiles are converted without the profile.
 

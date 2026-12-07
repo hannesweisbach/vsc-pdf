@@ -26,9 +26,11 @@ npm test             # CHROME_PATH=/path/to/chrome selects the browser
 ```
 
 - `test/extension.test.mjs` tests the extension host code (watcher events,
-  `%%EOF` check, poll, hidden tabs) with a stand-in for the `vscode` module.
+  `%%EOF` check, poll, hidden tabs, links with a fragment) with a stand-in for
+  the `vscode` module.
 - `test/webview.test.mjs` loads the webview page in Chrome, from a different
-  origin than its resources as in VS Code, and checks the reload behaviour.
+  origin than its resources as in VS Code, and checks the reload behaviour and
+  the link fragments.
   Without `CHROME_PATH` the test uses a Chrome from `~/.cache/puppeteer` or
   `/usr/bin/google-chrome`.
 
@@ -38,6 +40,7 @@ npm test             # CHROME_PATH=/path/to/chrome selects the browser
 
 | Path | Content |
 | --- | --- |
+| `src/pdfEditorProvider.ts` | Custom editor provider, links with a fragment |
 | `src/pdfDocument.ts` | File watcher and change delay |
 | `src/pdfPreview.ts` | One editor panel: reads the file, sends it to the webview |
 | `src/webviewHtml.ts` | Webview HTML and Content Security Policy |
@@ -69,6 +72,27 @@ functions that older Electron versions of VS Code do not have.
    of its parents, so an entry stays expanded when text is added before it.
 
 A tab in the background does not reload. It reloads when it becomes visible.
+
+## How a link with a fragment opens
+
+1. VS Code opens a link such as `file.pdf#page=5` in an editor for the URI
+   with the fragment. For VS Code, this URI is a different resource than
+   `file.pdf`. `openCustomDocument()` returns a `LinkDocument` for it, which
+   does not read or watch the file.
+2. `PdfEditorProvider.openLink()` sends the fragment to the editor of
+   `file.pdf` in the same editor group. If there is none, it opens one with the
+   command `vscode.openWith`. Then it closes the editor of the link. Thus no
+   editor tab has a fragment in its URI. A tab with a fragment would stay open
+   next to the tab of the file, and for a second click on the same link VS Code
+   would only activate that tab, without a jump to the target.
+3. The webview gives the fragment to `PDFLinkService.setHash()`, which the
+   pdf.js viewer uses for the fragment of its URL. For the parameters `search`
+   and `pagemode`, `setHash()` only sends the events `findfromurlhash` and
+   `pagemode`. `webview/main.ts` handles them.
+4. If the fragment arrives before the first load, the target replaces the
+   saved position, and the jump is not recorded in the Back history. When all
+   page sizes are known, the view goes to the location of the target again,
+   as after any first load.
 
 ## Release
 
