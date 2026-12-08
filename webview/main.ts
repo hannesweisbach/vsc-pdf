@@ -34,7 +34,8 @@ type HostMessage =
   | { type: "error"; message: string }
   | { type: "toggleSidebar" }
   | { type: "navigate"; direction: "back" | "forward" }
-  | { type: "showFragment"; fragment: string };
+  | { type: "showFragment"; fragment: string }
+  | { type: "print" };
 
 declare function acquireVsCodeApi(): {
   postMessage(message: unknown): void;
@@ -60,6 +61,7 @@ const ui = {
   pageCount: byId<HTMLSpanElement>("pr-page-count"),
   zoomOut: byId<HTMLButtonElement>("pr-zoom-out"),
   zoomIn: byId<HTMLButtonElement>("pr-zoom-in"),
+  print: byId<HTMLButtonElement>("pr-print"),
   scale: byId<HTMLSelectElement>("pr-scale"),
   scaleCustom: byId<HTMLOptionElement>("pr-scale-custom"),
   find: byId<HTMLInputElement>("pr-find"),
@@ -546,6 +548,7 @@ new ResizeObserver(() => {
 
 function updateToolbar(): void {
   ui.pageCount.textContent = active ? `/ ${active.numPages}` : "";
+  ui.print.disabled = !active;
   updatePageNumber();
   if (active) {
     updateScaleSelect(active.viewer.currentScale, active.viewer.currentScaleValue);
@@ -643,6 +646,33 @@ ui.scale.addEventListener("change", () => {
     active.viewer.currentScaleValue = ui.scale.value;
   }
 });
+
+// ------------------------------------------------------------------ print
+
+/**
+ * Sends the document on screen to the extension, which opens a print page in
+ * the browser. A webview cannot open the print dialog itself: its frame does
+ * not have the sandbox flag "allow-modals", so window.print() does nothing.
+ */
+async function requestPrint(): Promise<void> {
+  const view = active;
+  if (!view) {
+    return;
+  }
+  const pdf = view.pdfDocument;
+  let data: Uint8Array;
+  try {
+    // With values in form fields: a copy of the document that contains the
+    // values (an incremental update). The file itself does not change.
+    data = pdf.annotationStorage.size > 0 ? await pdf.saveDocument() : await pdf.getData();
+  } catch (error) {
+    showMessage(`The document cannot be printed: ${errorText(error)}`, "error");
+    return;
+  }
+  vscode.postMessage({ type: "print", data });
+}
+
+ui.print.addEventListener("click", () => void requestPrint());
 
 function onWheelZoom(view: DocView, event: WheelEvent): void {
   if (!(event.ctrlKey || event.metaKey) || view !== active) {
@@ -850,6 +880,9 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
       break;
     case "showFragment":
       showFragment(message.fragment);
+      break;
+    case "print":
+      void requestPrint();
       break;
   }
 });

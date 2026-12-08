@@ -29,8 +29,9 @@ npm test             # CHROME_PATH=/path/to/chrome selects the browser
   `%%EOF` check, poll, hidden tabs, links with a fragment) with a stand-in for
   the `vscode` module.
 - `test/webview.test.mjs` loads the webview page in Chrome, from a different
-  origin than its resources as in VS Code, and checks the reload behaviour and
-  the link fragments.
+  origin than its resources as in VS Code, and checks the reload behaviour,
+  the link fragments and the print page. The print test needs the PDF viewer
+  of Chrome: use Chrome, not `chrome-headless-shell`.
   Without `CHROME_PATH` the test uses a Chrome from `~/.cache/puppeteer` or
   `/usr/bin/google-chrome`.
 
@@ -48,6 +49,8 @@ npm test             # CHROME_PATH=/path/to/chrome selects the browser
 | `webview/docView.ts` | One pdf.js viewer for one loaded document |
 | `webview/outline.ts` | TOC tree |
 | `webview/history.ts` | Positions for Back and Forward |
+| `src/printServer.ts` | Local web server for the print page |
+| `webview/print.ts` | Print page in the browser: shows the document, opens the print dialog |
 
 The webview uses the legacy build of pdf.js. The modern build calls JavaScript
 functions that older Electron versions of VS Code do not have.
@@ -93,6 +96,35 @@ A tab in the background does not reload. It reloads when it becomes visible.
    saved position, and the jump is not recorded in the Back history. When all
    page sizes are known, the view goes to the location of the target again,
    as after any first load.
+
+## How printing works
+
+A webview cannot print. VS Code creates the frame of the webview with a sandbox
+that does not have the flag `allow-modals`, so the browser ignores
+`window.print()`. The extension therefore prints through the system browser:
+
+1. The webview sends the document on screen to the extension:
+   `PDFDocumentProxy.getData()`, or `saveDocument()` if the form fields have
+   values. `saveDocument()` appends the values as an incremental update; the
+   file does not change.
+2. `PrintServer` starts an HTTP server on 127.0.0.1 with a random port and
+   adds a job with a random key. The print page is at
+   `http://127.0.0.1:<port>/<key>/`. `vscode.env.asExternalUri` forwards the
+   port in a remote window, and `vscode.env.openExternal` opens the page.
+3. The print page shows `document.pdf` in an iframe, in the PDF viewer of the
+   browser. When the frame has loaded, `webview/print.ts` calls `print()` of
+   the window in the frame. The browser then prints the PDF, not the page.
+   Firefox (87 and later) fires the load event of the frame when its viewer
+   is ready to print. The Print button and Ctrl+P outside the frame call
+   `print()` again.
+4. The server serves only the print page, `print.js` and the document. The
+   document has `Content-Disposition: inline` with the file name, and no CSP
+   header, which could stop the PDF viewer. A job is removed 10 minutes after
+   its last request. The server stops when it has no jobs.
+
+`test/webview.test.mjs` replaces `window.print()` in every frame of the print
+page and checks that the frame with the PDF viewer of Chrome gets the call.
+The tests cannot open a real print dialog: check it by hand after a change.
 
 ## Release
 

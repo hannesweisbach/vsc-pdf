@@ -5,6 +5,7 @@
 
 import * as esbuild from "esbuild";
 import assert from "node:assert/strict";
+import { request } from "node:http";
 import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -53,6 +54,7 @@ class Uri {
   static parse(text) {
     const uri = new Uri(text.replace(/^[a-z]+:/, ""));
     uri.scheme = text.split(":")[0];
+    uri.text = text;
     return uri;
   }
   with({ fragment }) {
@@ -65,7 +67,7 @@ class Uri {
     return this.path;
   }
   toString() {
-    return `${this.scheme}://${this.path}${this.fragment ? `#${this.fragment}` : ""}`;
+    return this.text ?? `${this.scheme}://${this.path}${this.fragment ? `#${this.fragment}` : ""}`;
   }
 }
 
@@ -122,8 +124,28 @@ const vscode = {
       this.viewType = viewType;
     }
   },
-  window: { tabGroups: { all: [] } },
-  env: {},
+  window: {
+    tabGroups: { all: [] },
+    statusMessages: [],
+    errors: [],
+    setStatusBarMessage(text) {
+      vscode.window.statusMessages.push(text);
+      return { dispose() {} };
+    },
+    async showErrorMessage(text) {
+      vscode.window.errors.push(text);
+    },
+  },
+  env: {
+    opened: [],
+    async asExternalUri(uri) {
+      return uri;
+    },
+    async openExternal(uri) {
+      vscode.env.opened.push(uri.toString());
+      return true;
+    },
+  },
   commands: {
     calls: [],
     /** Stand-ins for VS Code commands, by command ID. */
@@ -137,7 +159,11 @@ const vscode = {
 
 async function loadModule() {
   const result = await esbuild.build({
-    entryPoints: [join(root, "src", "pdfEditorProvider.ts")],
+    stdin: {
+      contents: 'export { PdfEditorProvider } from "./src/pdfEditorProvider"; export { PrintServer, inlineDisposition } from "./src/printServer";',
+      resolveDir: root,
+      loader: "ts",
+    },
     bundle: true,
     platform: "node",
     format: "cjs",
@@ -202,6 +228,19 @@ function createPanel({ viewColumn = 1, active = true } = {}) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** GET without the normalization of fetch(), so that "../" reaches the server. */
+function rawGet(url, path) {
+  const { hostname, port } = new URL(url);
+  return new Promise((resolve, reject) => {
+    request({ hostname, port, path, method: "GET" }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    })
+      .on("error", reject)
+      .end();
+  });
+}
+
 async function waitFor(predicate, ms, what) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -217,13 +256,14 @@ async function waitFor(predicate, ms, what) {
 // ------------------------------------------------------------ tests
 
 test("extension host", async (t) => {
-  const { PdfEditorProvider } = await loadModule();
+  const { PdfEditorProvider, PrintServer } = await loadModule();
   const folder = mkdtempSync(join(tmpdir(), "pdf-live-test-"));
   const file = join(folder, "doc [1].pdf");
   writeFileSync(file, pdfA);
   const uri = Uri.file(file);
 
-  const provider = new PdfEditorProvider(Uri.file(root));
+  const printServer = new PrintServer(join(root, "dist", "webview"));
+  const provider = new PdfEditorProvider(Uri.file(root), printServer);
   const document = provider.openCustomDocument(uri);
   const panel = createPanel();
   provider.resolveCustomEditor(document, panel);
@@ -237,6 +277,7 @@ test("extension host", async (t) => {
   t.after(() => {
     panel.dispose();
     document.dispose();
+    printServer.dispose();
     rmSync(folder, { recursive: true, force: true });
   });
 
@@ -346,6 +387,52 @@ test("extension host", async (t) => {
     assert.deepEqual(posted.at(-1), { type: "navigate", direction: "back" });
   });
 
+  await t.test("the Print command asks the webview for the document", () => {
+    provider.activePreview.print();
+    assert.deepEqual(posted.at(-1), { type: "print" });
+  });
+
+  await t.test("a print message opens the print page in the browser", async () => {
+    panel.receive({ type: "print", data: new Uint8Array(pdfB) });
+    await waitFor(() => vscode.env.opened.length === 1, 1000, "openExternal");
+    const url = vscode.env.opened[0];
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/[\w-]{32}\/$/);
+    assert.equal(vscode.window.statusMessages.length, 1);
+
+    const page = await fetch(url);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-type"), /^text\/html/);
+    assert.match(page.headers.get("content-security-policy"), /default-src 'none'.*frame-src 'self'/);
+    assert.equal(page.headers.get("cache-control"), "no-store");
+    const html = await page.text();
+    assert.match(html, /<title>doc \[1\]\.pdf<\/title>/);
+    assert.match(html, /<iframe id="pr-document" src="document\.pdf"/);
+
+    const pdf = await fetch(new URL("document.pdf", url));
+    assert.equal(pdf.status, 200);
+    assert.equal(pdf.headers.get("content-type"), "application/pdf");
+    assert.equal(pdf.headers.get("content-disposition"), "inline; filename=\"doc [1].pdf\"; filename*=UTF-8''doc%20%5B1%5D.pdf");
+    assert.equal(pdf.headers.get("content-security-policy"), null, "a CSP can stop the PDF viewer of the browser");
+    assert.deepEqual(Buffer.from(await pdf.arrayBuffer()), pdfB);
+    assert.equal((await fetch(new URL("document.pdf", url))).status, 200, "a reload of the page loads the document again");
+
+    const script = await fetch(new URL("print.js", url));
+    assert.equal(script.status, 200);
+    assert.equal(script.headers.get("content-type"), "text/javascript");
+    for (const path of ["main.js", "pdf.worker.min.mjs", "cmaps/Adobe-Japan1-UCS2.bcmap"]) {
+      assert.equal((await fetch(new URL(path, url))).status, 404, `only the files of the print page: ${path}`);
+    }
+    const key = new URL(url).pathname.split("/")[1];
+    assert.equal(await rawGet(url, `/${key}/print.js`), 200, "control for the paths below");
+    for (const path of [`/${key}/../extension.js`, `/${key}/%2e%2e/extension.js`, `/${key}/..%2fextension.js`, `/${key}/.hidden`]) {
+      assert.equal(await rawGet(url, path), 404, path);
+    }
+    const unknown = await fetch(new URL("/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/", url));
+    assert.equal(unknown.status, 404, "unknown key");
+    assert.match(await unknown.text(), /expired/);
+    assert.equal((await fetch(url, { method: "POST" })).status, 404);
+  });
+
   await t.test("delete -> fileDeleted message", async () => {
     rmSync(file);
     fireWatcher("delete");
@@ -354,12 +441,13 @@ test("extension host", async (t) => {
 });
 
 test("links with a fragment", async (t) => {
-  const { PdfEditorProvider } = await loadModule();
+  const { PdfEditorProvider, PrintServer } = await loadModule();
   const folder = mkdtempSync(join(tmpdir(), "pdf-live-test-"));
   const file = join(folder, "doc.pdf");
   writeFileSync(file, pdfA);
   const fileUri = Uri.file(file);
-  const provider = new PdfEditorProvider(Uri.file(root));
+  const printServer = new PrintServer(join(root, "dist", "webview"));
+  const provider = new PdfEditorProvider(Uri.file(root), printServer);
 
   /** Editors that the stand-in for "vscode.openWith" opened. */
   const opened = [];
@@ -391,6 +479,7 @@ test("links with a fragment", async (t) => {
       editor.panel.dispose();
       editor.document.dispose();
     }
+    printServer.dispose();
     rmSync(folder, { recursive: true, force: true });
   });
 
@@ -465,4 +554,33 @@ test("links with a fragment", async (t) => {
       ["load"],
     );
   });
+});
+
+test("the browser saves the printed document with its file name", async () => {
+  const { inlineDisposition } = await loadModule();
+  assert.equal(inlineDisposition("a.pdf"), "inline; filename=\"a.pdf\"; filename*=UTF-8''a.pdf");
+  assert.equal(
+    inlineDisposition('Über "100%" (v2).pdf'),
+    "inline; filename=\"_ber _100__ (v2).pdf\"; filename*=UTF-8''%C3%9Cber%20%22100%25%22%20%28v2%29.pdf",
+  );
+});
+
+test("print server removes idle jobs and then stops", async () => {
+  const { PrintServer } = await loadModule();
+  const server = new PrintServer(join(root, "dist", "webview"), 300);
+  const job = { data: new Uint8Array(pdfA), title: "a.pdf" };
+  const first = await server.add(job);
+  await sleep(200);
+  const second = await server.add(job);
+  assert.equal(new URL(second).port, new URL(first).port, "one server for all jobs");
+  assert.notEqual(second, first);
+  await sleep(200);
+  assert.equal((await fetch(second)).status, 200, "a request keeps the job");
+  assert.equal((await fetch(first)).status, 404, "the first job expired");
+  await sleep(450);
+  await assert.rejects(fetch(second), "the server stops without jobs");
+  const third = await server.add(job);
+  assert.equal((await fetch(third)).status, 200, "the server starts again");
+  server.dispose();
+  await assert.rejects(fetch(third));
 });

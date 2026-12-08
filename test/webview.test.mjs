@@ -58,6 +58,36 @@ function listen(handler) {
   });
 }
 
+/** The print server of the extension (src/printServer.ts does not import "vscode"). */
+async function loadPrintServer() {
+  const result = await esbuild.build({
+    entryPoints: [join(root, "src", "printServer.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    write: false,
+  });
+  return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`);
+}
+
+/** Values of the form fields of a PDF by field name, read with pdf.js. */
+async function pdfFieldValues(bytes) {
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const task = pdfjs.getDocument({ data: new Uint8Array(bytes), verbosity: 0 });
+  const doc = await task.promise;
+  const values = {};
+  for (let n = 1; n <= doc.numPages; n++) {
+    for (const annotation of await (await doc.getPage(n)).getAnnotations()) {
+      if (annotation.fieldName) {
+        values[annotation.fieldName] = annotation.fieldValue;
+      }
+    }
+  }
+  const pages = doc.numPages;
+  await task.destroy();
+  return { pages, values };
+}
+
 async function buildHtml(resourceOrigin) {
   const result = await esbuild.build({
     entryPoints: [join(root, "src", "webviewHtml.ts")],
@@ -168,6 +198,7 @@ test("webview", async (t) => {
   }
   const pdfA = readFileSync(join(fixtures, "doc-a.pdf"));
   const pdfB = readFileSync(join(fixtures, "doc-b.pdf"));
+  const pdfForm = readFileSync(join(fixtures, "form.pdf"));
 
   /** State of the visible view and the TOC. */
   const snapshot = () =>
@@ -592,8 +623,135 @@ test("webview", async (t) => {
     assert.equal(after.page, chapter4.page);
   });
 
+  const { PrintServer } = await loadPrintServer();
+  const printServer = new PrintServer(webviewDir);
+  t.after(() => printServer.dispose());
+  const printProblems = [];
+
+  /** The last "print" message of the webview, with the document as a Buffer. */
+  const lastPrintMessage = async () => {
+    const message = await page.evaluate(() => {
+      const posted = window.__posted.filter((m) => m.type === "print");
+      const last = posted.at(-1);
+      if (!last) {
+        return null;
+      }
+      let binary = "";
+      for (const byte of last.data) {
+        binary += String.fromCharCode(byte);
+      }
+      return { keys: Object.keys(last).sort(), data: btoa(binary), count: posted.length };
+    });
+    return message && { ...message, data: Buffer.from(message.data, "base64") };
+  };
+
+  await t.test("the Print button sends the document on screen", async () => {
+    await load(pdfA, true);
+    await settle();
+    assert.equal(await page.isEnabled("#pr-print"), true);
+    await page.click("#pr-print");
+    await page.waitForFunction(() => window.__posted.some((m) => m.type === "print"));
+    const message = await lastPrintMessage();
+    assert.deepEqual(message.keys, ["data", "type"]);
+    assert.ok(message.data.equals(pdfA), "the bytes of the file");
+
+    // Command from the extension (PDF Live: Print...).
+    await page.evaluate(() => window.postMessage({ type: "print" }, "*"));
+    await page.waitForFunction(() => window.__posted.filter((m) => m.type === "print").length === 2);
+    assert.ok((await lastPrintMessage()).data.equals(pdfA));
+  });
+
+  await t.test("values typed into form fields are in the printed document", async () => {
+    await load(pdfForm, true);
+    await settle();
+    const field = page.locator(".pr-viewer-container:not(.pr-staging) .textWidgetAnnotation input").first();
+    await field.fill("Printed value");
+    await page.click("#pr-print");
+    await page.waitForFunction(() => window.__posted.filter((m) => m.type === "print").length === 3);
+    const { data } = await lastPrintMessage();
+    // An incremental update: the file, then the changed objects.
+    assert.ok(data.length > pdfForm.length && data.subarray(0, pdfForm.length).equals(pdfForm));
+    assert.deepEqual(await pdfFieldValues(data), { pages: 2, values: { name: "Printed value" } });
+    assert.deepEqual(await pdfFieldValues(pdfForm), { pages: 2, values: { name: "" } }, "the file is unchanged");
+    await load(pdfA, true);
+    await settle();
+  });
+
+  /**
+   * Opens the print page of a job in a new tab. window.print() of every frame
+   * is replaced: it counts the calls.
+   */
+  async function openPrintPage(job) {
+    const url = await printServer.add({ title: "test.pdf", ...job });
+    const tab = await browser.newPage({ viewport: { width: 1000, height: 800 } });
+    const origin = new URL(url).origin;
+    tab.on("console", (msg) => {
+      // Messages of the PDF viewer of the browser are not ours.
+      if (msg.location().url.startsWith(origin) && (msg.type() === "error" || /Content Security Policy/i.test(msg.text()))) {
+        printProblems.push(`console.${msg.type()}: ${msg.text()}`);
+      }
+    });
+    tab.on("pageerror", (error) => printProblems.push(`pageerror: ${error.message}`));
+    await tab.addInitScript(() => {
+      window.__printCalls = 0;
+      window.print = () => window.__printCalls++;
+    });
+    await tab.goto(url);
+    return { tab, url };
+  }
+
+  /** The frame of the print page that shows the document. */
+  const documentFrame = (tab) => tab.mainFrame().childFrames().find((frame) => frame.url().endsWith("/document.pdf"));
+
+  /** Waits until window.print() of the document frame was called `count` times. */
+  async function waitForPrints(tab, count) {
+    await tab.waitForFunction(
+      (n) => document.getElementById("pr-document").contentWindow?.__printCalls === n,
+      count,
+      { timeout: 15000 },
+    );
+  }
+
+  await t.test("the print page shows the document in the browser and opens its print dialog", async () => {
+    const { tab } = await openPrintPage({ data: new Uint8Array(pdfA) });
+    await waitForPrints(tab, 1);
+    assert.equal(await tab.title(), "test.pdf");
+    assert.equal(await tab.evaluate(() => window.__printCalls), 0, "not the print dialog of the page itself");
+    assert.ok(documentFrame(tab), "the frame shows document.pdf");
+    assert.ok(
+      tab.frames().some((frame) => frame.url().startsWith("chrome-extension://")),
+      "the PDF viewer of Chrome shows the document (chrome-headless-shell has none)",
+    );
+    assert.equal(await tab.evaluate(() => document.getElementById("pr-document").contentDocument.contentType), "application/pdf");
+    assert.match(await tab.textContent("#pr-status"), /click Print/);
+
+    // A second try: the Print button, and Ctrl+P outside the frame.
+    assert.equal(await tab.isEnabled("#pr-print"), true);
+    await tab.click("#pr-print");
+    await waitForPrints(tab, 2);
+    await tab.focus("#pr-print");
+    await tab.keyboard.press("Control+P");
+    await waitForPrints(tab, 3);
+    assert.equal(await tab.evaluate(() => window.__printCalls), 0);
+
+    // A reload loads the document again.
+    await tab.reload();
+    await waitForPrints(tab, 1);
+    await tab.close();
+  });
+
+  await t.test("the print page prints the document with the form values", async () => {
+    const { data } = await lastPrintMessage();
+    const { tab, url } = await openPrintPage({ data: new Uint8Array(data) });
+    await waitForPrints(tab, 1);
+    const served = Buffer.from(await (await fetch(new URL("document.pdf", url))).arrayBuffer());
+    assert.ok(served.equals(data));
+    await tab.close();
+  });
+
   await t.test("no errors in the console", () => {
     assert.deepEqual(problems, []);
+    assert.deepEqual(printProblems, []);
   });
 
   await page.screenshot({ path: join(root, "test", "screenshot.png") });

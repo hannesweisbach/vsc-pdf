@@ -2,6 +2,7 @@
 # Builds the test PDFs with pdflatex.
 #   doc-a.pdf  base document: 6 chapters, sections, subsections
 #   doc-b.pdf  same document with a longer chapter 1 and one more section in chapter 4
+#   form.pdf   print test: a text field on a portrait page, then a landscape page
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p fixtures build
@@ -42,7 +43,28 @@ EOF
   cp "build/$out.pdf" "fixtures/$out.pdf"
 }
 
+write_form() {
+  cat >build/form.tex <<'EOF'
+\documentclass{article}
+\usepackage[a4paper]{geometry}
+\usepackage{hyperref}
+\pagestyle{empty}
+\begin{document}
+\begin{Form}
+\TextField[name=name,width=8cm,height=1cm]{Name:}
+\end{Form}
+\newpage
+\pdfpagewidth=297mm
+\pdfpageheight=210mm
+Landscape page.
+\end{document}
+EOF
+  (cd build && pdflatex -interaction=batchmode form.tex >/dev/null)
+  cp build/form.pdf fixtures/form.pdf
+}
+
 write_tex a doc-a
 write_tex b doc-b
+write_form
 rm -rf build
 ls -l fixtures

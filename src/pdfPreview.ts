@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import type { PdfDocument } from "./pdfDocument";
+import type { PrintServer } from "./printServer";
 import { buildWebviewHtml } from "./webviewHtml";
 
 /** Why the extension sends the file to the webview. */
@@ -13,7 +14,8 @@ type WebviewMessage =
   | { type: "loadFailed"; id: number; message: string; passwordCancelled: boolean }
   | { type: "passwordRequest"; incorrect: boolean }
   | { type: "openExternal"; url: string }
-  | { type: "history"; canGoBack: boolean; canGoForward: boolean };
+  | { type: "history"; canGoBack: boolean; canGoForward: boolean }
+  | { type: "print"; data: Uint8Array };
 
 /** Whether the webview has positions for Back and Forward. */
 export interface HistoryState {
@@ -74,6 +76,7 @@ export class PdfPreview {
     private readonly extensionUri: vscode.Uri,
     readonly document: PdfDocument,
     readonly panel: vscode.WebviewPanel,
+    private readonly printServer: PrintServer,
   ) {
     const webviewRoot = vscode.Uri.joinPath(extensionUri, "dist", "webview");
     panel.webview.options = { enableScripts: true, localResourceRoots: [webviewRoot] };
@@ -122,6 +125,11 @@ export class PdfPreview {
     } else {
       this.fragment = fragment;
     }
+  }
+
+  /** Asks the webview for the document on screen. It answers with a "print" message. */
+  print(): void {
+    this.post({ type: "print" });
   }
 
   private dispose(): void {
@@ -179,6 +187,9 @@ export class PdfPreview {
         this.history = { canGoBack: message.canGoBack, canGoForward: message.canGoForward };
         this.onDidChangeHistoryEmitter.fire();
         break;
+      case "print":
+        await this.openPrintPage(message);
+        break;
       case "openExternal": {
         let uri: vscode.Uri;
         try {
@@ -191,6 +202,28 @@ export class PdfPreview {
         }
         break;
       }
+    }
+  }
+
+  /**
+   * Opens the print page of the document in the browser. A webview cannot
+   * open a print dialog, see src/printServer.ts.
+   */
+  private async openPrintPage(message: Extract<WebviewMessage, { type: "print" }>): Promise<void> {
+    const name = this.fileName();
+    if (!(message.data instanceof Uint8Array)) {
+      void vscode.window.showErrorMessage(`Cannot print ${name}: the viewer sent no document.`);
+      return;
+    }
+    try {
+      const url = await this.printServer.add({ data: message.data, title: name });
+      // In a remote window, VS Code forwards the port to the local computer.
+      const external = await vscode.env.asExternalUri(vscode.Uri.parse(url));
+      if (await vscode.env.openExternal(external)) {
+        vscode.window.setStatusBarMessage(`Opened ${name} in the browser for printing.`, 5000);
+      }
+    } catch (error) {
+      void vscode.window.showErrorMessage(`Cannot print ${name}: ${String(error)}`);
     }
   }
 
