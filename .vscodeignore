@@ -9,3 +9,4 @@ tsconfig.json
 **/*.ts
 .gitignore
 DEVELOPMENT.md
+examples/**
