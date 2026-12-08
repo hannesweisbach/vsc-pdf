@@ -48,10 +48,17 @@ const extensionOptions = {
   logLevel: "info",
 };
 
-/** @type {esbuild.BuildOptions} */
+/**
+ * The webview (main.js, with pdf.js) and the script of the print page that
+ * the extension opens in the browser (print.js, without pdf.js).
+ * @type {esbuild.BuildOptions}
+ */
 const webviewOptions = {
-  entryPoints: [join(root, "webview", "main.ts")],
-  outfile: join(outWebview, "main.js"),
+  entryPoints: {
+    main: join(root, "webview", "main.ts"),
+    print: join(root, "webview", "print.ts"),
+  },
+  outdir: outWebview,
   bundle: true,
   platform: "browser",
   format: "esm",

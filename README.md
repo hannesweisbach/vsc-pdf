@@ -12,7 +12,8 @@ A PDF viewer for VS Code, based on [pdf.js](https://mozilla.github.io/pdf.js/).
 Other functions: page numbers in the TOC, a mark on the TOC entry of the
 section in view, page navigation, Back and Forward, zoom (toolbar, Ctrl + mouse
 wheel), find (Ctrl+F, Enter, Shift+Enter), links in the PDF, links to a page of
-the PDF (`file.pdf#page=5`), password-protected files, a resizable sidebar.
+the PDF (`file.pdf#page=5`), password-protected files, a resizable sidebar,
+print (Ctrl+P) through the web browser.
 
 ## Install
 
@@ -116,6 +117,43 @@ corner of the page. Without `page`, `zoom` applies to the page on screen.
   the system limit of inotify instances is reached.
 - A tab in the background does not reload. It reloads when it becomes visible.
 
+## Print
+
+A VS Code editor tab cannot open a print dialog. Thus the viewer prints through
+your default web browser:
+
+1. Press Ctrl+P (macOS: Cmd+P), click the printer button in the toolbar, or
+   run **PDF Live: Print in Browser**.
+2. The browser shows the document in its PDF viewer and opens the print
+   dialog.
+3. In the print dialog, select the printer, the pages and the number of copies.
+
+- The browser prints the PDF itself, so text and lines are as sharp as in the
+  PDF.
+- The browser prints the version of the document that is on screen, with the
+  values that you typed into form fields.
+- If the print dialog does not open, click **Print** at the top of the page.
+- If the browser downloads PDF files instead of showing them, open the
+  download and print it from there.
+- The browser asks for the password of a password-protected document again.
+- The browser gets the document from a web server of the extension. The server
+  accepts only connections from the same computer, and the address of each
+  print page contains a random key. The server stops 10 minutes after the last
+  request.
+- In a remote window (for example SSH, WSL or a container), VS Code forwards
+  the port of the server to your computer.
+
+Ctrl+P prints only while the PDF has the keyboard focus. In the side bar, the
+panel and other editors, Ctrl+P opens Quick Open as usual. To use Ctrl+P for
+Quick Open in the PDF too, open **Keyboard Shortcuts**, search for
+`pdfLive.print` and remove the keybinding, or add this to `keybindings.json`:
+
+```json
+{ "key": "ctrl+p", "command": "-pdfLive.print" }
+```
+
+On macOS, use `cmd+p`.
+
 ## Settings
 
 | Setting | Default | Description |
@@ -124,11 +162,13 @@ corner of the page. Without `page`, `zoom` applies to the page on screen.
 | `pdfLive.reloadDelay` | `300` | Time in ms without further file change events before the reload starts. |
 
 Commands: **PDF Live: Reload Document**, **PDF Live: Toggle Table of
-Contents**, **PDF Live: Go Back**, **PDF Live: Go Forward**.
+Contents**, **PDF Live: Go Back**, **PDF Live: Go Forward**, **PDF Live: Print
+in Browser**.
 
 ## Limitations
 
-- No thumbnails, no printing, no saving of form fields or annotations.
+- No thumbnails, no saving of form fields or annotations.
+- Printing needs a web browser that can show PDF files.
 - A link in a PDF to a local file, for example `\href{other.pdf#page=3}{text}`
   in LaTeX, has no effect.
 - JavaScript in PDF files is not executed.

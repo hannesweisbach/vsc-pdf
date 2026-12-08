@@ -82,6 +82,8 @@ ${options.headExtra ?? ""}</head>
     <option value="4">400%</option>
   </select>
   <button id="pr-zoom-in" class="pr-icon-button" title="Zoom In">${ICONS.plus}</button>
+  <span class="pr-separator"></span>
+  <button id="pr-print" class="pr-icon-button" title="Print in Browser" disabled>${ICONS.print}</button>
   <span class="pr-spacer"></span>
   <div class="pr-find">
     <input id="pr-find" type="text" placeholder="Find" aria-label="Find in document" spellcheck="false" autocomplete="off">
@@ -126,4 +128,5 @@ const ICONS = {
   arrowDown: svg("M8 3v10M4 9l4 4 4-4"),
   collapseAll: svg("M4 8.5l4-4 4 4M4 12.5l4-4 4 4"),
   expandAll: svg("M4 3.5l4 4 4-4M4 7.5l4 4 4-4"),
+  print: svg("M4.5 5.5v-4h7v4M4.5 11.5h-3v-6h13v6h-3M4.5 9.5h7v5h-7z"),
 };

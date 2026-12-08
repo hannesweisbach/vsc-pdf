@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { PdfDocument } from "./pdfDocument";
 import { PdfPreview } from "./pdfPreview";
+import type { PrintServer } from "./printServer";
 
 /**
  * The document of an editor that VS Code opens for a link with a fragment,
@@ -25,7 +26,10 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
   /** Link fragments for the next editor of a file, by the URI of the file. */
   private readonly pendingFragments = new Map<string, string>();
 
-  constructor(private readonly extensionUri: vscode.Uri) {}
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly printServer: PrintServer,
+  ) {}
 
   openCustomDocument(uri: vscode.Uri): PdfDocument | LinkDocument {
     return uri.fragment ? new LinkDocument(uri) : new PdfDocument(uri);
@@ -36,7 +40,7 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       void this.openLink(document.uri, panel);
       return;
     }
-    const preview = new PdfPreview(this.extensionUri, document, panel);
+    const preview = new PdfPreview(this.extensionUri, document, panel, this.printServer);
     this.previews.add(preview);
     const key = document.uri.toString();
     const fragment = this.pendingFragments.get(key);

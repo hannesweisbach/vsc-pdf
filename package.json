@@ -59,6 +59,12 @@
         "title": "Go Forward",
         "category": "PDF Live",
         "icon": "$(arrow-right)"
+      },
+      {
+        "command": "pdfLive.print",
+        "title": "Print in Browser",
+        "category": "PDF Live",
+        "icon": "$(print)"
       }
     ],
     "menus": {
@@ -77,6 +83,10 @@
         },
         {
           "command": "pdfLive.navigateForward",
+          "when": "activeCustomEditorId == pdfLive.viewer"
+        },
+        {
+          "command": "pdfLive.print",
           "when": "activeCustomEditorId == pdfLive.viewer"
         }
       ]
@@ -107,6 +117,12 @@
         "win": "alt+right",
         "mac": "ctrl+shift+-",
         "when": "activeCustomEditorId == pdfLive.viewer && pdfLive.canNavigateForward"
+      },
+      {
+        "command": "pdfLive.print",
+        "key": "ctrl+p",
+        "mac": "cmd+p",
+        "when": "activeCustomEditorId == pdfLive.viewer && !sideBarFocus && !panelFocus && !auxiliaryBarFocus && !inQuickOpen"
       }
     ],
     "configuration": {
