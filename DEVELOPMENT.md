@@ -37,6 +37,18 @@ npm test             # CHROME_PATH=/path/to/chrome selects the browser
 
 `npm run typecheck` checks the types of the extension and of the webview.
 
+## Example document
+
+`examples/example.pdf` is a document to try the viewer by hand. Each section
+shows one function: TOC, links with Back and Forward, find, form fields,
+print, a landscape page and the live reload. The footer of each page
+shows the time of the build, so you can see when the viewer reloads.
+
+```sh
+cd examples
+pdflatex example.tex && pdflatex example.tex
+```
+
 ## Source layout
 
 | Path | Content |

@@ -2,3 +2,8 @@ node_modules/
 dist/
 *.vsix
 test/screenshot.png
+# LaTeX build files of the example document
+examples/*.aux
+examples/*.log
+examples/*.out
+examples/*.toc

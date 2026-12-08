@@ -1,0 +1,283 @@
+% Example document for PDF Live. Each section shows one function of the
+% viewer: table of contents, links with Back and Forward, find, form fields,
+% print, a landscape page and the live reload.
+%
+% Build it twice, so that the table of contents is complete:
+%
+%   pdflatex example.tex && pdflatex example.tex
+%
+% The footer of each page shows the time of the build. Thus you can see when
+% the viewer has loaded a new version.
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.5cm,footskip=1.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{pdflscape}
+\usepackage{fancyhdr}
+\usepackage{lipsum}
+\usepackage[
+  bookmarksnumbered,
+  colorlinks,
+  linkcolor=blue!60!black,
+  urlcolor=teal!70!black,
+  pdftitle={PDF Live Example},
+]{hyperref}
+
+% Time of the build (hh:mm:ss) from the creation date of the PDF.
+\ExplSyntaxOn
+\str_new:N \g_example_build_str
+\str_gset:Nx \g_example_build_str { \pdfcreationdate }
+\NewDocumentCommand \buildtime { }
+  {
+    \str_range:Nnn \g_example_build_str { 11 } { 12 } :
+    \str_range:Nnn \g_example_build_str { 13 } { 14 } :
+    \str_range:Nnn \g_example_build_str { 15 } { 16 }
+  }
+\ExplSyntaxOff
+
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[L]{\small\color{gray}PDF Live example}
+\fancyfoot[C]{\thepage}
+\fancyfoot[R]{\small\color{gray}Built at \buildtime}
+
+\newcommand{\tryit}[1]{%
+  \par\medskip\noindent
+  \colorbox{blue!7}{\parbox{\dimexpr\linewidth-2\fboxsep}{\small\textbf{Try it:} #1}}%
+  \par\medskip}
+
+\begin{document}
+
+\hypertarget{start}{}
+\begin{center}
+  {\LARGE\bfseries PDF Live Example\par}
+  \medskip
+  {\large A document to try the functions of the viewer\par}
+  \medskip
+  {\small\color{gray}Built at \buildtime\par}
+\end{center}
+\bigskip
+
+\noindent Each section of this document shows one function of PDF Live:
+
+\begin{itemize}
+  \item Section~\ref{sec:toc}: table of contents in the sidebar
+  \item Section~\ref{sec:links}: links, Back and Forward
+  \item Section~\ref{sec:find}: find in the document
+  \item Section~\ref{sec:forms}: form fields
+  \item Section~\ref{sec:print}: print
+  \item Section~\ref{sec:landscape}: a landscape page
+  \item Section~\ref{sec:reload}: live reload
+\end{itemize}
+
+\tableofcontents
+
+% ---------------------------------------------------------------------------
+\newpage
+\section{Table of Contents}\label{sec:toc}
+
+The sidebar shows the outline of this PDF. The entry of the section in view
+is marked. Sections that have subsections can be expanded and collapsed.
+
+\tryit{Expand the entries of this section in the sidebar. Click an entry.
+Scroll the document and look at the mark in the sidebar. Drag the border of
+the sidebar to change its width.}
+
+\subsection{A Subsection}
+\lipsum[1]
+
+\subsection{A Subsection with Subsubsections}
+\lipsum[2]
+
+\subsubsection{First Subsubsection}
+\lipsum[3]
+
+\subsubsection{Second Subsubsection}
+\lipsum[4]
+
+\subsection{The Last Subsection}
+\lipsum[5]
+
+% ---------------------------------------------------------------------------
+\section{Links, Back and Forward}\label{sec:links}
+
+Before a jump to a link target, the viewer records the position. Back returns
+to it, Forward goes to the link target again.
+
+\tryit{Click a link below, then click Back in the toolbar, press Alt+Left or
+use the Back button of the mouse. Then go Forward again.}
+
+\begin{itemize}
+  \item The Siemens star in Figure~\ref{fig:star} on
+        page~\pageref{fig:star}.
+  \item Equation~\eqref{eq:euler} in Section~\ref{sec:print}.
+  \item The wide table on the landscape page, Table~\ref{tab:wide}.
+  \item A footnote.\footnote{The footnote mark is a link too.}
+  \item \hyperlink{start}{The start of the document.}
+  \item An external link opens in the web browser:
+        \url{https://mozilla.github.io/pdf.js/}.
+\end{itemize}
+
+You can also type a page number into the toolbar. Back returns from there too.
+
+% ---------------------------------------------------------------------------
+\section{Find}\label{sec:find}
+
+Press Ctrl+F and type a word. Enter goes to the next match, Shift+Enter to
+the previous match.
+
+\tryit{Find \emph{quokka}. The word occurs three times in this document:
+here, in the wide table and in the last section.}
+
+\begin{itemize}
+  \item Ligatures: the words \emph{office}, \emph{efficient} and
+        \emph{final} contain the ligatures ff, ffi and fi. Find
+        \emph{ffi}.
+  \item Accents: find \emph{cafe}. The viewer also finds \emph{café},
+        \emph{naïve} and \emph{Zürich}.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\newpage
+\section{Form Fields}\label{sec:forms}
+
+The viewer shows the form fields of the PDF. It does not save the values in
+the file, but it prints them.
+
+\tryit{Fill in the fields, then print the document. The printout shows the
+values that you typed.}
+
+\begin{Form}
+  \renewcommand{\LayoutTextField}[2]{\makebox[2.5cm][l]{#1}#2}
+  \renewcommand{\LayoutChoiceField}[2]{\makebox[2.5cm][l]{#1}#2}
+  \renewcommand{\LayoutCheckField}[2]{\makebox[2.5cm][l]{#1}#2}
+  \noindent
+  \TextField[name=name,width=8cm,height=0.6cm,bordercolor={0.6 0.6 0.6}]{Name:}\par\medskip
+  \noindent
+  {% The label at the top of the field, not at its baseline.
+    \renewcommand{\LayoutTextField}[2]{\makebox[2.5cm][l]{\raisebox{\dimexpr2.5cm-2ex\relax}{#1}}#2}%
+    \TextField[name=comment,multiline=true,width=10cm,height=2.5cm,bordercolor={0.6 0.6 0.6}]{Comment:}\par}\medskip
+  \noindent
+  % No default value: hyperref writes the default of a choice field encoded
+  % twice, and the viewer cannot read it.
+  \ChoiceMenu[combo,name=paper,width=3cm,height=0.6cm,bordercolor={0.6 0.6 0.6}]{Paper:}{A4,Letter,A5}\par\medskip
+  \noindent
+  \ChoiceMenu[radio,name=color,default=Color,bordercolor={0.6 0.6 0.6}]{Print in:}{Color,Gray}\par\medskip
+  \noindent
+  \CheckBox[name=checked,width=0.5cm,height=0.5cm,bordercolor={0.6 0.6 0.6}]{Checked:}
+\end{Form}
+
+% ---------------------------------------------------------------------------
+\newpage
+\section{Print}\label{sec:print}
+
+Ctrl+P or the printer button in the toolbar opens the document in the PDF
+viewer of the web browser. Then the browser opens its print dialog. The
+browser prints the PDF itself, so text and lines are as sharp as in the PDF.
+
+\tryit{Press Ctrl+P. In the print preview, look at the thin lines, the center
+of the star and the small text. Then click into the Explorer of VS Code and
+press Ctrl+P: there, Ctrl+P opens Quick Open.}
+
+\subsection{Thin Lines and a Siemens Star}
+
+These figures show the quality of a printout. If the pages are printed as
+images with a low resolution, the thin lines get lighter or disappear, and the
+center of the star becomes gray.
+
+\begin{figure}[h]
+  \centering
+  \begin{tikzpicture}
+    \foreach \w [count=\i] in {0.05,0.1,0.2,0.4,0.8,1.6} {
+      \draw[line width=\w pt] (0,-\i*0.45) -- (6,-\i*0.45);
+      \node[anchor=west,font=\small] at (6.2,-\i*0.45) {\w\,pt};
+    }
+    \begin{scope}[shift={(10.5,-1.6)}]
+      \foreach \a in {0,10,...,350} {
+        \fill (0,0) -- (\a:2) arc[start angle=\a, end angle=\a+5, radius=2] -- cycle;
+      }
+    \end{scope}
+  \end{tikzpicture}
+  \caption{Lines from 0.05\,pt to 1.6\,pt, and a Siemens star with 36
+           spokes.}\label{fig:star}
+\end{figure}
+
+\subsection{Text Sizes}
+
+{\tiny The quick brown fox jumps over the lazy dog. (tiny)}\par
+{\scriptsize The quick brown fox jumps over the lazy dog. (scriptsize)}\par
+{\footnotesize The quick brown fox jumps over the lazy dog. (footnotesize)}\par
+{\normalsize The quick brown fox jumps over the lazy dog. (normalsize)}\par
+{\Large The quick brown fox jumps over the lazy dog.}\par
+{\Huge The quick brown fox.}\par
+
+\subsection{Colors and a Formula}
+
+\begin{center}
+  \begin{tikzpicture}
+    \shade[left color=red, right color=blue] (0,0) rectangle (4,1);
+    \shade[left color=black, right color=white] (4.5,0) rectangle (8.5,1);
+    \foreach \c [count=\i] in {red,orange,yellow,green,cyan,blue,violet} {
+      \fill[\c] (8.5+\i*0.6,0) rectangle +(0.5,1);
+    }
+  \end{tikzpicture}
+\end{center}
+
+\begin{equation}\label{eq:euler}
+  e^{i\pi} + 1 = 0
+  \qquad
+  \int_{-\infty}^{\infty} e^{-x^2}\,\mathrm{d}x = \sqrt{\pi}
+  \qquad
+  \sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}
+\end{equation}
+
+% ---------------------------------------------------------------------------
+\begin{landscape}
+\section{A Landscape Page}\label{sec:landscape}
+
+This page is turned by 90 degrees. The viewer shows it in landscape
+orientation. Look at this page in the print preview of the browser.
+
+\begin{table}[h]
+  \centering
+  \caption{A table that is too wide for a portrait page.}\label{tab:wide}
+  \begin{tabular}{lrrrrrrrrrrrr}
+    \toprule
+    Animal & Jan & Feb & Mar & Apr & May & Jun & Jul & Aug & Sep & Oct & Nov & Dec \\
+    \midrule
+    Quokka   & 12 & 14 & 15 & 13 & 11 &  9 &  8 &  9 & 11 & 13 & 14 & 15 \\
+    Wombat   &  4 &  5 &  6 &  6 &  5 &  4 &  3 &  3 &  4 &  5 &  6 &  6 \\
+    Platypus &  2 &  2 &  3 &  3 &  2 &  1 &  1 &  1 &  2 &  2 &  3 &  3 \\
+    Echidna  &  7 &  6 &  6 &  5 &  4 &  4 &  3 &  4 &  5 &  6 &  7 &  7 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+\end{landscape}
+
+% ---------------------------------------------------------------------------
+\section{Live Reload}\label{sec:reload}
+
+When the PDF file changes, the viewer loads it again. It keeps the page, the
+scroll position, the zoom and the expanded entries of the table of contents.
+
+\tryit{%
+\begin{enumerate}
+  \item Scroll to this page.
+  \item Open \texttt{example.tex} and add a paragraph to
+        Section~\ref{sec:toc}, which is before this page.
+  \item Build the document: \texttt{pdflatex example.tex}.
+  \item The viewer shows the new version at the same position. The time in
+        the footer changes.
+\end{enumerate}}
+
+pdfLaTeX writes the file in several steps. The viewer waits until the file is
+complete, so it does not show a half-written document. This is the last
+quokka in this document.
+
+\end{document}
