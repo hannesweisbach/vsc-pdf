@@ -52,9 +52,17 @@ export class DocView {
   /** The user scrolled, clicked or typed in this view. */
   userInteracted = false;
 
+  /**
+   * Settles when the view is destroyed, for example when a reload replaces
+   * it. A request to the worker for the document can then fail, or never
+   * get an answer.
+   */
+  readonly whenDestroyed: Promise<void>;
+
   private readonly pagesInit: Promise<void>;
   private readonly initialPosition: Promise<void>;
   private destroyed = false;
+  private resolveDestroyed!: () => void;
 
   /**
    * @param initialFragment A URL fragment, see showFragment(). The view shows
@@ -70,6 +78,7 @@ export class DocView {
     history: NavigationHistory,
     initialFragment: string | null = null,
   ) {
+    this.whenDestroyed = new Promise((resolve) => (this.resolveDestroyed = resolve));
     this.container = document.createElement("div");
     this.container.className = "pr-viewer-container";
     this.container.classList.toggle("pr-staging", staging);
@@ -237,6 +246,7 @@ export class DocView {
       return;
     }
     this.destroyed = true;
+    this.resolveDestroyed();
     this.viewer.setDocument(null as unknown as PDFDocumentProxy);
     this.linkService.setDocument(null);
     this.container.remove();

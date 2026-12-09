@@ -35,7 +35,8 @@ type HostMessage =
   | { type: "toggleSidebar" }
   | { type: "navigate"; direction: "back" | "forward" }
   | { type: "showFragment"; fragment: string }
-  | { type: "print" };
+  | { type: "print" }
+  | { type: "checkFocus" };
 
 declare function acquireVsCodeApi(): {
   postMessage(message: unknown): void;
@@ -101,6 +102,8 @@ let active: DocView | null = null;
 /** A document that is loading or rendering behind `active`. */
 let staging: { task: PDFDocumentLoadingTask; view: DocView | null } | null = null;
 let loadGeneration = 0;
+/** A load is in progress: from the "load" message to its end, also while the worker starts. */
+let documentLoading = false;
 
 /**
  * The position that the next reload restores. It is set when a reload starts
@@ -177,6 +180,7 @@ function userNavigated(): void {
 
 async function openDocument(message: Extract<HostMessage, { type: "load" }>): Promise<void> {
   const generation = ++loadGeneration;
+  documentLoading = true;
   cancelStaging();
   const isReload = active !== null;
   if (isReload && !pinnedTarget) {
@@ -232,6 +236,7 @@ async function openDocument(message: Extract<HostMessage, { type: "load" }>): Pr
       active ? `The changed file could not be loaded: ${text} The previous version is shown.` : `Cannot open the PDF: ${text}`,
       "error",
     );
+    documentLoading = false;
     vscode.postMessage({ type: "loadFailed", id: message.id, message: text, passwordCancelled });
     return;
   }
@@ -287,6 +292,7 @@ async function openDocument(message: Extract<HostMessage, { type: "load" }>): Pr
     });
   }
   hideMessage();
+  documentLoading = false;
   vscode.postMessage({ type: "loaded", id: message.id });
 }
 
@@ -650,26 +656,81 @@ ui.scale.addEventListener("change", () => {
 // ------------------------------------------------------------------ print
 
 /**
+ * Time after a print request in which another request is ignored. The time
+ * counts from the last request, also an ignored one: a held key repeats the
+ * request every few milliseconds, longer than any fixed time.
+ */
+const PRINT_REPEAT_MS = 1000;
+/** A print request is in progress. */
+let printBusy = false;
+/** performance.now() of the last print request, also of an ignored one. */
+let lastPrintRequest = -Infinity;
+
+/**
  * Sends the document on screen to the extension, which opens a print page in
  * the browser. A webview cannot open the print dialog itself: its frame does
  * not have the sandbox flag "allow-modals", so window.print() does nothing.
  */
 async function requestPrint(): Promise<void> {
-  const view = active;
-  if (!view) {
+  if (!active) {
+    const text = documentLoading ? "The document is not loaded yet. Print it when it appears." : "There is no document to print.";
+    showMessage(text, "warning");
     return;
   }
-  const pdf = view.pdfDocument;
-  let data: Uint8Array;
+  // A double click or a held key opens one print page, not several.
+  const now = performance.now();
+  const repeated = now - lastPrintRequest < PRINT_REPEAT_MS;
+  lastPrintRequest = now;
+  if (printBusy || repeated) {
+    return;
+  }
+  printBusy = true;
   try {
-    // With values in form fields: a copy of the document that contains the
-    // values (an incremental update). The file itself does not change.
-    data = pdf.annotationStorage.size > 0 ? await pdf.saveDocument() : await pdf.getData();
-  } catch (error) {
-    showMessage(`The document cannot be printed: ${errorText(error)}`, "error");
-    return;
+    let view = active;
+    let data = await documentToPrint(view);
+    // A reload replaced the document while it was read: print the new one.
+    while (!data && active && active !== view) {
+      view = active;
+      data = await documentToPrint(view);
+    }
+    if (data) {
+      vscode.postMessage({ type: "print", data });
+    }
+  } finally {
+    printBusy = false;
   }
-  vscode.postMessage({ type: "print", data });
+}
+
+/**
+ * The document of `view`, with the values of the form fields. null if a
+ * reload replaced the view meanwhile, or if the document cannot be read: a
+ * message then tells why.
+ */
+async function documentToPrint(view: DocView): Promise<Uint8Array | null> {
+  const pdf = view.pdfDocument;
+  const replaced = view.whenDestroyed.then(() => null);
+  // With values in form fields: a copy of the document that contains the
+  // values (an incremental update). The file itself does not change. The
+  // viewer also stores values itself, for example for a preselected radio
+  // button. Thus, if the copy fails, the file is printed.
+  if (pdf.annotationStorage.size > 0) {
+    try {
+      return await Promise.race([pdf.saveDocument(), replaced]);
+    } catch (error) {
+      if (view !== active) {
+        return null;
+      }
+      showMessage(`The values of the form fields are not printed: ${errorText(error)}`, "warning");
+    }
+  }
+  try {
+    return await Promise.race([pdf.getData(), replaced]);
+  } catch (error) {
+    if (view === active) {
+      showMessage(`The document cannot be printed: ${errorText(error)}`, "error");
+    }
+    return null;
+  }
 }
 
 ui.print.addEventListener("click", () => void requestPrint());
@@ -884,6 +945,9 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
     case "print":
       void requestPrint();
       break;
+    case "checkFocus":
+      postFocus(document.hasFocus());
+      break;
   }
 });
 
@@ -893,3 +957,13 @@ ui.back.disabled = true;
 ui.forward.disabled = true;
 workerPromise.catch((error: unknown) => showMessage(`Cannot start the PDF renderer: ${errorText(error)}`, "error"));
 vscode.postMessage({ type: "ready" });
+
+// The extension sets a context key, so that Ctrl+P prints only while the
+// webview has the keyboard focus. Elsewhere, for example in the status bar
+// or the tabs, Ctrl+P opens Quick Open.
+function postFocus(focused: boolean): void {
+  vscode.postMessage({ type: "focus", focused });
+}
+window.addEventListener("focus", () => postFocus(true));
+window.addEventListener("blur", () => postFocus(false));
+postFocus(document.hasFocus());

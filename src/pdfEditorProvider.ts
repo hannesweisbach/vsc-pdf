@@ -58,7 +58,7 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         this.setActivePreview(undefined);
       }
     });
-    preview.onDidChangeHistory(() => {
+    preview.onDidChangeState(() => {
       if (this.activePreview === preview) {
         this.updateContextKeys();
       }
@@ -135,14 +135,15 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
   }
 
   /**
-   * The keybindings of Go Back and Go Forward (see package.json) apply only
-   * while these keys are true. Otherwise the same keys run the VS Code
-   * commands of the same name.
+   * The keybindings of Go Back, Go Forward and Print (see package.json) apply
+   * only while these keys are true. Otherwise the same keys run the VS Code
+   * commands of the same name (Ctrl+P: Quick Open).
    */
   private updateContextKeys(): void {
-    const history = this.activePreview?.history;
-    void vscode.commands.executeCommand("setContext", "pdfLive.canNavigateBack", history?.canGoBack ?? false);
-    void vscode.commands.executeCommand("setContext", "pdfLive.canNavigateForward", history?.canGoForward ?? false);
+    const preview = this.activePreview;
+    void vscode.commands.executeCommand("setContext", "pdfLive.canNavigateBack", preview?.history.canGoBack ?? false);
+    void vscode.commands.executeCommand("setContext", "pdfLive.canNavigateForward", preview?.history.canGoForward ?? false);
+    void vscode.commands.executeCommand("setContext", "pdfLive.viewerFocus", preview?.focused ?? false);
   }
 }
 

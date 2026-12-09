@@ -50,7 +50,8 @@ jobs:
           cache: npm
       - run: npm ci
       # The test PDFs are in the repository, so pdflatex is not needed. The
-      # browser test uses the Google Chrome of the runner image.
+      # browser tests use the Google Chrome and the Firefox of the runner
+      # image.
       - name: Test
         run: npm test
       - name: Package
