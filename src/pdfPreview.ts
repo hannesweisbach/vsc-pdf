@@ -15,6 +15,7 @@ type WebviewMessage =
   | { type: "passwordRequest"; incorrect: boolean }
   | { type: "openExternal"; url: string }
   | { type: "history"; canGoBack: boolean; canGoForward: boolean }
+  | { type: "focus"; focused: boolean }
   | { type: "print"; data: Uint8Array };
 
 /** Whether the webview has positions for Back and Forward. */
@@ -45,10 +46,12 @@ export class PdfPreview {
   private readonly disposables: vscode.Disposable[] = [];
   private disposed = false;
 
-  private readonly onDidChangeHistoryEmitter = new vscode.EventEmitter<void>();
-  /** Fires when Back or Forward becomes available or unavailable. */
-  readonly onDidChangeHistory = this.onDidChangeHistoryEmitter.event;
+  private readonly onDidChangeStateEmitter = new vscode.EventEmitter<void>();
+  /** Fires when `history` or `focused` changes. */
+  readonly onDidChangeState = this.onDidChangeStateEmitter.event;
   history: HistoryState = { canGoBack: false, canGoForward: false };
+  /** The webview has the keyboard focus. */
+  focused = false;
   private ready = false;
   /** A link fragment that arrived before the webview was ready. */
   private fragment: string | undefined;
@@ -92,6 +95,15 @@ export class PdfPreview {
       }),
       document.onDidDelete(() => this.post({ type: "fileDeleted" })),
       panel.onDidChangeViewState(() => {
+        if (!panel.active && this.focused) {
+          // A hidden webview does not always tell that it lost the focus.
+          this.focused = false;
+          this.onDidChangeStateEmitter.fire();
+        } else if (panel.active) {
+          // A webview that has kept the focus gets no focus event, so it is
+          // asked. A webview that gets the focus later tells it then.
+          this.post({ type: "checkFocus" });
+        }
         this.updatePolling();
         if (panel.visible) {
           void this.onVisible();
@@ -139,7 +151,7 @@ export class PdfPreview {
     for (const d of this.disposables) {
       d.dispose();
     }
-    this.onDidChangeHistoryEmitter.dispose();
+    this.onDidChangeStateEmitter.dispose();
   }
 
   private post(message: unknown): void {
@@ -185,7 +197,11 @@ export class PdfPreview {
       }
       case "history":
         this.history = { canGoBack: message.canGoBack, canGoForward: message.canGoForward };
-        this.onDidChangeHistoryEmitter.fire();
+        this.onDidChangeStateEmitter.fire();
+        break;
+      case "focus":
+        this.focused = message.focused === true;
+        this.onDidChangeStateEmitter.fire();
         break;
       case "print":
         await this.openPrintPage(message);
@@ -216,15 +232,42 @@ export class PdfPreview {
       return;
     }
     try {
-      const url = await this.printServer.add({ data: message.data, title: name });
-      // In a remote window, VS Code forwards the port to the local computer.
-      const external = await vscode.env.asExternalUri(vscode.Uri.parse(url));
-      if (await vscode.env.openExternal(external)) {
+      const address = await this.printServer.add({
+        data: message.data,
+        title: name,
+        source: this.document.uri.toString(),
+      });
+      // In a remote window, openExternal forwards the port to the local
+      // computer itself. asExternalUri before it would forward the
+      // forwarded port again.
+      if (await vscode.env.openExternal(vscode.Uri.parse(address))) {
         vscode.window.setStatusBarMessage(`Opened ${name} in the browser for printing.`, 5000);
+      } else if (!(await this.offerPrintAddress(name, vscode.Uri.parse(address)))) {
+        // Nobody will open the page: free the memory of the document.
+        this.printServer.removePage(address);
       }
     } catch (error) {
       void vscode.window.showErrorMessage(`Cannot print ${name}: ${String(error)}`);
     }
+  }
+
+  /**
+   * The browser did not open: the user can open the print page by hand.
+   * Returns whether the user has copied the address.
+   */
+  private async offerPrintAddress(name: string, url: vscode.Uri): Promise<boolean> {
+    const copy = "Copy Address";
+    const answer = await vscode.window.showWarningMessage(
+      `The browser did not open the print page of ${name}. Copy its address and open it in a browser.`,
+      copy,
+    );
+    if (answer !== copy) {
+      return false;
+    }
+    // For use outside VS Code: forward the port in a remote window.
+    const external = await vscode.env.asExternalUri(url);
+    await vscode.env.clipboard.writeText(external.toString());
+    return true;
   }
 
   /** Does a reload that was held back while the panel was hidden. */

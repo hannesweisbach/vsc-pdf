@@ -2,7 +2,7 @@
 
 ## Build
 
-Requires Node.js 22 or later. The CI uses Node.js 24.
+Requires Node.js 24 or later, like the CI.
 
 ```sh
 npm install
@@ -118,25 +118,101 @@ that does not have the flag `allow-modals`, so the browser ignores
 1. The webview sends the document on screen to the extension:
    `PDFDocumentProxy.getData()`, or `saveDocument()` if the form fields have
    values. `saveDocument()` appends the values as an incremental update; the
-   file does not change.
+   file does not change. If `saveDocument()` fails, the webview sends the
+   file. If a reload replaces the document meanwhile, the webview sends the
+   new document: the request for the old one can fail, or never get an
+   answer. A request within 1 s after the last request, also an ignored
+   one, is ignored: a double click or a held Ctrl+P opens one print page.
 2. `PrintServer` starts an HTTP server on 127.0.0.1 with a random port and
    adds a job with a random key. The print page is at
-   `http://127.0.0.1:<port>/<key>/`. `vscode.env.asExternalUri` forwards the
-   port in a remote window, and `vscode.env.openExternal` opens the page.
+   `http://127.0.0.1:<port>/<key>/`. `vscode.env.openExternal` opens the
+   page, and in a remote window also forwards the port. Do not give it the
+   result of `vscode.env.asExternalUri`: it would forward the forwarded port
+   again. If the browser does not open, a warning offers to copy the
+   address; only that address goes through `asExternalUri`.
 3. The print page shows `document.pdf` in an iframe, in the PDF viewer of the
-   browser. When the frame has loaded, `webview/print.ts` calls `print()` of
-   the window in the frame. The browser then prints the PDF, not the page.
-   Firefox (87 and later) fires the load event of the frame when its viewer
-   is ready to print. The Print button and Ctrl+P outside the frame call
-   `print()` again.
-4. The server serves only the print page, `print.js` and the document. The
+   browser; without `print.js` too. When the frame has loaded the document,
+   `webview/print.ts` calls `print()` of the window in the frame. The
+   browser then prints the PDF, not the page. After each load of the frame,
+   the page decides what the frame shows (`FrameState`):
+   - Chrome: the document is a frame at the address of the document whose
+     `contentType` is `application/pdf`. A reply of the server with an error
+     (for example an expired page) has the same address, but is text.
+   - Firefox: the frame shows the PDF viewer of Firefox, which has another
+     origin: the page cannot read the address of the frame, but `print()` of
+     the frame works. Firefox (87 and later) fires the load event of the
+     frame when its viewer is ready to print.
+   - A frame of another origin can also be an error page of the browser, or
+     the viewer of a PDF extension. Before the page takes such a frame for
+     the document the first time, it asks the server (`status`) whether it
+     has sent the document. If `print()` of the frame fails (a PDF
+     extension in Chrome), the status line says to print in the viewer.
+   - After Chrome has shown the document, a frame of another origin is
+     another page (the error page for a link that the CSP blocks). After
+     Firefox has shown its viewer, it is the viewer again (for example after
+     Back in the frame). Firefox keeps the document in the frame for a link
+     that the CSP blocks.
+   - Firefox fires no load event for its error page in the frame. While the
+     frame does not show the document, the page checks every 10 s: an empty
+     frame means a download; a frame of another origin whose document the
+     server has not sent means an error.
+
+   The load event of the page comes after the load event of the frame: if
+   the frame has loaded before `print.js` runs, the page decides then. The
+   Print button and Ctrl+P outside the frame call `print()` again.
+
+   Ctrl+P while the frame has the keyboard focus (after a click into the
+   document) does not reach the page: Chrome (unless the frame has a
+   selection) and Firefox then print the page itself. Thus the page does
+   not give the frame the focus before `print()`, and it takes the focus
+   back after each print dialog (`afterprint` too). The print style of the
+   page shows only a note to close the dialog and press Ctrl+P again.
+
+   A visible Firefox does not open the print dialog by itself (tested by
+   hand); the status line then says to click Print. The headless Firefox of
+   the test prints on load.
+4. The server serves only the print page, `print.js`, the document and
+   `status`. The
    document has `Content-Disposition: inline` with the file name, and no CSP
    header, which could stop the PDF viewer. A job is removed 10 minutes after
-   its last request. The server stops when it has no jobs.
+   its last request. The server keeps one job per file (by its URI): a new
+   print of a file removes the older job of that file, and its print page
+   expires. If the browser does not open and the user closes the warning,
+   the job is removed at once. The server stops when it has no
+   jobs. A new server uses
+   the port of the last one if it is free, so that VS Code does not forward
+   one more port in a remote window.
+5. The key is in the command line of `xdg-open` and of the browser, which
+   other users can read. On Linux, the server therefore finds the owner of
+   the client socket and accepts only connections of the user of VS Code
+   (else HTTP 403, with the reason). The client socket is in
+   `/proc/net/tcp`, or in `/proc/net/tcp6` if the client connects through
+   an IPv6 socket to `::ffff:127.0.0.1`. The client address can be any
+   address in 127.0.0.0/8, so the search uses the addresses and ports that
+   the server sees. The check fails closed: if the server cannot find the
+   client socket, or the socket belongs to root, it refuses the connection.
+   A print that fails is better than a document that another user reads.
+   Not tested in WSL 2: a browser in Windows that reaches the server through
+   the localhost relay of WSL (root) would be refused. The check does not
+   cover the local end of a forwarded port in a remote window.
 
 `test/webview.test.mjs` replaces `window.print()` in every frame of the print
 page and checks that the frame with the PDF viewer of Chrome gets the call.
-The tests cannot open a real print dialog: check it by hand after a change.
+`test/firefox.test.mjs` sets Firefox to print without a dialog into a PDF
+file, and checks that file. Playwright cannot control an installed Firefox,
+so this test uses WebDriver BiDi. It skips if it finds no Firefox
+(`FIREFOX_PATH`). The tests cannot open a real print dialog, and they send
+Ctrl+P to the page as an event, past the focus and the keys of the browser:
+check the dialog and Ctrl+P by hand after a change, also after a click into
+the document.
+
+Ctrl+P prints only while the webview has the keyboard focus: the webview
+tells the extension when it gets and loses the focus, and the extension sets
+the context key `pdfLive.viewerFocus`. When the panel becomes active, the
+extension asks the webview (`checkFocus`): a webview that has kept the focus
+gets no new focus event. The focus keys of VS Code
+(`sideBarFocus`, `panelFocus` and so on) do not cover all other parts of the
+window, for example the tabs and the status bar.
 
 ## Release
 

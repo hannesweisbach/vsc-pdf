@@ -132,7 +132,13 @@ your default web browser:
   PDF.
 - The browser prints the version of the document that is on screen, with the
   values that you typed into form fields.
-- If the print dialog does not open, click **Print** at the top of the page.
+- If the browser does not open, VS Code offers to copy the address of the
+  print page. Open it in a browser.
+- If the print dialog does not open (for example in Firefox), click **Print**
+  at the top of the page.
+- If you click into the document on the print page, Ctrl+P prints the print
+  page instead, and its preview shows only a note. Close the dialog and press
+  Ctrl+P again, or click **Print**.
 - If the browser downloads PDF files instead of showing them, open the
   download and print it from there.
 - The browser asks for the password of a password-protected document again.
@@ -140,11 +146,16 @@ your default web browser:
   accepts only connections from the same computer, and the address of each
   print page contains a random key. The server stops 10 minutes after the last
   request.
+- On Linux, the server also refuses connections that other users of the same
+  computer open, and connections whose user it cannot tell. In a remote
+  window, this protects the remote computer only: on your computer, other
+  users can connect to the forwarded port.
 - In a remote window (for example SSH, WSL or a container), VS Code forwards
   the port of the server to your computer.
 
-Ctrl+P prints only while the PDF has the keyboard focus. In the side bar, the
-panel and other editors, Ctrl+P opens Quick Open as usual. To use Ctrl+P for
+Ctrl+P prints only while the PDF has the keyboard focus. Elsewhere, for
+example in the side bar, the panel, the tabs or another editor, Ctrl+P opens
+Quick Open as usual. To use Ctrl+P for
 Quick Open in the PDF too, open **Keyboard Shortcuts**, search for
 `pdfLive.print` and remove the keybinding, or add this to `keybindings.json`:
 

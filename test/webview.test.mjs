@@ -268,9 +268,33 @@ test("webview", async (t) => {
 
   await page.goto(pageUrl);
 
+  await t.test("Print without a document tells why nothing is printed", async () => {
+    await page.evaluate(() => window.postMessage({ type: "print" }, "*"));
+    await page.waitForFunction(() => !document.getElementById("pr-message").hidden);
+    assert.match(await page.textContent("#pr-message"), /no document to print/);
+    assert.equal(await page.evaluate(() => window.__posted.filter((m) => m.type === "print").length), 0);
+  });
+
   await t.test("initial load shows the TOC in the sidebar", async () => {
-    const result = await load(pdfA, false);
+    // Records the texts of the message bar.
+    await page.evaluate(() => {
+      const message = document.getElementById("pr-message");
+      window.__shown = [];
+      new MutationObserver(() => message.hidden || window.__shown.push(message.textContent)).observe(message, {
+        attributes: true,
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+    });
+    const loading = load(pdfA, false);
+    await page.evaluate(() => window.postMessage({ type: "print" }, "*"));
+    const result = await loading;
     assert.equal(result.type, "loaded");
+    assert.ok(
+      (await page.evaluate(() => window.__shown)).some((text) => /not loaded yet/.test(text)),
+      "Print during the load tells that the document is not loaded yet",
+    );
     await page.waitForFunction(() => document.querySelector(".pr-toc-page")?.textContent !== "");
     const s = await snapshot();
     assert.equal(s.sidebarHidden, false);
@@ -625,6 +649,8 @@ test("webview", async (t) => {
 
   const { PrintServer } = await loadPrintServer();
   const printServer = new PrintServer(webviewDir);
+  /** Number of print jobs: each job gets its own file, so that no job replaces another. */
+  let printJobs = 0;
   t.after(() => printServer.dispose());
   const printProblems = [];
 
@@ -655,10 +681,35 @@ test("webview", async (t) => {
     assert.deepEqual(message.keys, ["data", "type"]);
     assert.ok(message.data.equals(pdfA), "the bytes of the file");
 
-    // Command from the extension (PDF Live: Print...).
+    // Command from the extension (PDF Live: Print..., Ctrl+P), after the
+    // time in which repeated requests are ignored.
+    await settle(1100);
     await page.evaluate(() => window.postMessage({ type: "print" }, "*"));
     await page.waitForFunction(() => window.__posted.filter((m) => m.type === "print").length === 2);
     assert.ok((await lastPrintMessage()).data.equals(pdfA));
+  });
+
+  await t.test("a double click on Print sends the document once", async () => {
+    await settle(1100);
+    await page.dblclick("#pr-print");
+    await page.evaluate(() => window.postMessage({ type: "print" }, "*"));
+    await settle(500);
+    assert.equal((await lastPrintMessage()).count, 3);
+    await settle(1100);
+  });
+
+  await t.test("a held Ctrl+P sends the document once", async () => {
+    // The key repeats: VS Code runs the command for each repeat. 2.5 s is
+    // longer than the time in which a repeated request is ignored.
+    await page.evaluate(async () => {
+      for (let i = 0; i < 50; i++) {
+        window.postMessage({ type: "print" }, "*");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    });
+    await settle(500);
+    assert.equal((await lastPrintMessage()).count, 4);
+    await settle(1100);
   });
 
   await t.test("values typed into form fields are in the printed document", async () => {
@@ -667,7 +718,7 @@ test("webview", async (t) => {
     const field = page.locator(".pr-viewer-container:not(.pr-staging) .textWidgetAnnotation input").first();
     await field.fill("Printed value");
     await page.click("#pr-print");
-    await page.waitForFunction(() => window.__posted.filter((m) => m.type === "print").length === 3);
+    await page.waitForFunction(() => window.__posted.filter((m) => m.type === "print").length === 5);
     const { data } = await lastPrintMessage();
     // An incremental update: the file, then the changed objects.
     assert.ok(data.length > pdfForm.length && data.subarray(0, pdfForm.length).equals(pdfForm));
@@ -682,7 +733,7 @@ test("webview", async (t) => {
    * is replaced: it counts the calls.
    */
   async function openPrintPage(job) {
-    const url = await printServer.add({ title: "test.pdf", ...job });
+    const url = await printServer.add({ title: "test.pdf", source: `file:///test-${++printJobs}.pdf`, ...job });
     const tab = await browser.newPage({ viewport: { width: 1000, height: 800 } });
     const origin = new URL(url).origin;
     tab.on("console", (msg) => {
@@ -740,6 +791,165 @@ test("webview", async (t) => {
     await tab.close();
   });
 
+  await t.test("after a print dialog, Ctrl+P reaches the print page, not the frame", async () => {
+    const { tab } = await openPrintPage({ data: new Uint8Array(pdfA) });
+    await waitForPrints(tab, 1);
+    // With the keyboard focus in the frame, Chrome and Firefox print the
+    // print page at Ctrl+P, not the document.
+    const focused = () => tab.evaluate(() => document.activeElement?.id);
+    assert.equal(await focused(), "pr-print", "the page has the focus after the dialog");
+
+    // A click into the document gives the frame the focus: Ctrl+P does not
+    // reach the page, and the browser prints the page. It shows only a note.
+    const box = await tab.locator("#pr-document").boundingBox();
+    await tab.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await tab.waitForFunction(() => document.activeElement?.id === "pr-document");
+    await tab.emulateMedia({ media: "print" });
+    const shown = await tab.evaluate(() =>
+      ["pr-bar", "pr-document", "pr-print-note"].map((id) => getComputedStyle(document.getElementById(id)).display),
+    );
+    assert.deepEqual(shown, ["none", "none", "block"]);
+    assert.match(await tab.textContent("#pr-print-note"), /Close this dialog, then press Ctrl\+P again/);
+    await tab.emulateMedia({ media: null });
+    await tab.evaluate(() => window.dispatchEvent(new Event("afterprint")));
+    assert.equal(await focused(), "pr-print", "after that dialog, Ctrl+P reaches the page again");
+    await tab.close();
+  });
+
+  /** Dispatches a keydown of Ctrl and a key on the print page. true if the page prevented the default. */
+  const pressCtrl = (tab, key, code) =>
+    tab.evaluate(
+      ([key, code]) => !window.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey: true, cancelable: true })),
+      [key, code],
+    );
+  const printCalls = (tab) => tab.evaluate(() => document.getElementById("pr-document").contentWindow?.__printCalls);
+
+  await t.test("Ctrl+P on the print page with other keyboard layouts", async () => {
+    const { tab } = await openPrintPage({ data: new Uint8Array(pdfA) });
+    await waitForPrints(tab, 1);
+    assert.equal(await pressCtrl(tab, "з", "KeyP"), true, "Russian: the key at the place of P");
+    await waitForPrints(tab, 2);
+    assert.equal(await pressCtrl(tab, "p", "KeyR"), true, "Dvorak: P");
+    await waitForPrints(tab, 3);
+    assert.equal(await pressCtrl(tab, "l", "KeyP"), false, "Dvorak: L, at the place of P in QWERTY");
+    assert.equal(await pressCtrl(tab, "ц", "KeyW"), false, "Russian: another key");
+    assert.equal(await printCalls(tab), 3);
+    await tab.close();
+  });
+
+  await t.test("the print page prints after a link in the document and tells when the frame has left it", async () => {
+    const { tab } = await openPrintPage({ data: new Uint8Array(pdfA) });
+    await waitForPrints(tab, 1);
+    // A link to a place in the document: the PDF viewer can change the fragment.
+    await tab.evaluate(() => (document.getElementById("pr-document").contentWindow.location.hash = "page=2"));
+    await tab.click("#pr-print");
+    await waitForPrints(tab, 2);
+    assert.equal(await pressCtrl(tab, "p", "KeyP"), true);
+    await waitForPrints(tab, 3);
+
+    // A link to another page.
+    await tab.evaluate(() => (document.getElementById("pr-document").contentWindow.location.href = "about:blank"));
+    await tab.waitForFunction(() => /no longer shows the document/.test(document.getElementById("pr-status").textContent));
+    await tab.evaluate(() => (document.getElementById("pr-status").textContent = ""));
+    await tab.click("#pr-print");
+    assert.match(await tab.textContent("#pr-status"), /no longer shows the document/);
+    await tab.evaluate(() => (document.getElementById("pr-status").textContent = ""));
+    assert.equal(await pressCtrl(tab, "p", "KeyP"), false, "not prevented: the key keeps its function in the browser");
+    assert.match(await tab.textContent("#pr-status"), /no longer shows the document/);
+    assert.equal(await tab.evaluate(() => window.__printCalls), 0);
+    await tab.close();
+  });
+
+  await t.test("a page of another origin in the frame is not the document", async () => {
+    const { tab } = await openPrintPage({ data: new Uint8Array(pdfA) });
+    await waitForPrints(tab, 1);
+    // A link in the document to another site. The CSP of the print page
+    // blocks it: Chrome shows an error page of another origin in the frame.
+    await tab.evaluate((href) => (document.getElementById("pr-document").contentWindow.location.href = href), pageUrl);
+    await tab.waitForFunction(() => /no longer shows the document/.test(document.getElementById("pr-status").textContent));
+    await tab.evaluate(() => (document.getElementById("pr-status").textContent = ""));
+    await tab.click("#pr-print");
+    assert.match(await tab.textContent("#pr-status"), /no longer shows the document/);
+    assert.equal(await pressCtrl(tab, "p", "KeyP"), false, "not prevented: the key keeps its function in the browser");
+    await tab.close();
+  });
+
+  await t.test("the print page does not print an error reply in place of the document", async () => {
+    const url = await printServer.add({ title: "test.pdf", source: `file:///test-${++printJobs}.pdf`, data: new Uint8Array(pdfA) });
+    const tab = await browser.newPage();
+    // As for a print page whose job has expired meanwhile.
+    await tab.route("**/document.pdf", (route) =>
+      route.fulfill({ status: 404, contentType: "text/plain; charset=utf-8", body: "This print page has expired." }),
+    );
+    await tab.addInitScript(() => {
+      window.__printCalls = 0;
+      window.print = () => window.__printCalls++;
+    });
+    await tab.goto(url);
+    await tab.waitForFunction(() => /did not send the document/.test(document.getElementById("pr-status").textContent));
+    assert.match(await tab.evaluate(() => document.getElementById("pr-document").contentDocument.body.textContent), /expired/);
+    assert.equal(await printCalls(tab), 0);
+    assert.equal(await tab.evaluate(() => window.__printCalls), 0);
+    assert.equal(await tab.isDisabled("#pr-print"), true);
+    assert.equal(await pressCtrl(tab, "p", "KeyP"), false);
+    assert.match(await tab.textContent("#pr-status"), /did not send the document/, "Ctrl+P keeps the reason");
+    await tab.close();
+  });
+
+  await t.test("a network error in place of the document is not taken for a PDF viewer", async () => {
+    const url = await printServer.add({ title: "test.pdf", source: `file:///test-${++printJobs}.pdf`, data: new Uint8Array(pdfA) });
+    const tab = await browser.newPage();
+    // As for a server that stops, or a remote tunnel that breaks: Chrome
+    // shows its error page, which has another origin.
+    await tab.route("**/document.pdf", (route) => route.abort("connectionreset"));
+    await tab.goto(url);
+    await tab.waitForFunction(() => /could not load the document/.test(document.getElementById("pr-status").textContent));
+    assert.equal(await tab.isDisabled("#pr-print"), true);
+    assert.equal(await pressCtrl(tab, "p", "KeyP"), false);
+    assert.match(await tab.textContent("#pr-status"), /could not load the document/);
+    await tab.close();
+  });
+
+  await t.test("the print page shows the document also without its script", async () => {
+    const url = await printServer.add({ title: "test.pdf", source: `file:///test-${++printJobs}.pdf`, data: new Uint8Array(pdfA) });
+    const tab = await browser.newPage();
+    // As for a content blocker.
+    await tab.route("**/print.js", (route) => route.abort("blockedbyclient"));
+    await tab.goto(url);
+    await tab.waitForFunction(
+      () => document.getElementById("pr-document").contentDocument?.contentType === "application/pdf",
+      undefined,
+      { timeout: 15000 },
+    );
+    await tab.close();
+  });
+
+  await t.test("Ctrl+P before the document has loaded leaves the key to the browser", async () => {
+    const url = await printServer.add({ title: "test.pdf", source: `file:///test-${++printJobs}.pdf`, data: new Uint8Array(pdfA) });
+    const tab = await browser.newPage();
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    await tab.route("**/document.pdf", async (route) => {
+      await held;
+      await route.continue();
+    });
+    await tab.addInitScript(() => {
+      window.__printCalls = 0;
+      window.print = () => window.__printCalls++;
+    });
+    await tab.goto(url, { waitUntil: "domcontentloaded" });
+    const ctrlP = () =>
+      tab.evaluate(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "p", ctrlKey: true, cancelable: true })));
+    assert.equal(await ctrlP(), true, "not prevented: the browser prints the page");
+    assert.match(await tab.textContent("#pr-status"), /not loaded yet/);
+
+    release();
+    await waitForPrints(tab, 1);
+    assert.equal(await ctrlP(), false, "prevented: the page prints the document");
+    await waitForPrints(tab, 2);
+    await tab.close();
+  });
+
   await t.test("the print page prints the document with the form values", async () => {
     const { data } = await lastPrintMessage();
     const { tab, url } = await openPrintPage({ data: new Uint8Array(data) });
@@ -747,6 +957,58 @@ test("webview", async (t) => {
     const served = Buffer.from(await (await fetch(new URL("document.pdf", url))).arrayBuffer());
     assert.ok(served.equals(data));
     await tab.close();
+  });
+
+  await t.test("a reload while the document is read for printing prints the new document", async () => {
+    await load(pdfForm, true);
+    await settle(1100);
+    await page.locator(".pr-viewer-container:not(.pr-staging) .textWidgetAnnotation input").first().fill("Lost value");
+    // The worker gets no request for the copy with the form values, so the
+    // copy never comes. The requests for the new document go through.
+    await page.evaluate(() => {
+      const post = Worker.prototype.postMessage;
+      window.__restoreWorker = () => (Worker.prototype.postMessage = post);
+      Worker.prototype.postMessage = function (message, ...rest) {
+        if (message?.action === "SaveDocument") {
+          window.__saveHeld = true;
+          return;
+        }
+        return post.call(this, message, ...rest);
+      };
+    });
+    const count = await page.evaluate(() => window.__posted.filter((m) => m.type === "print").length);
+    try {
+      await page.click("#pr-print");
+      await page.waitForFunction(() => window.__saveHeld);
+      await load(pdfA, true);
+      await page.waitForFunction((n) => window.__posted.filter((m) => m.type === "print").length === n + 1, count, {
+        timeout: 10000,
+      });
+    } finally {
+      await page.evaluate(() => window.__restoreWorker());
+    }
+    assert.ok((await lastPrintMessage()).data.equals(pdfA), "the new document");
+    assert.equal(await page.isHidden("#pr-message"), true, "no error message");
+  });
+
+  await t.test("the webview tells the extension when it gets and loses the keyboard focus", async () => {
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    const focus = await page.evaluate(() => window.__posted.filter((m) => m.type === "focus").map((m) => m.focused));
+    assert.equal(typeof focus[0], "boolean", "the first message tells the focus at the start");
+    assert.deepEqual(focus.slice(-2), [false, true]);
+
+    // The extension asks when the panel becomes active again.
+    const count = focus.length;
+    await page.evaluate(() => window.postMessage({ type: "checkFocus" }, "*"));
+    await page.waitForFunction((n) => window.__posted.filter((m) => m.type === "focus").length === n + 1, count);
+    const answer = await page.evaluate(() => [
+      window.__posted.filter((m) => m.type === "focus").at(-1).focused,
+      document.hasFocus(),
+    ]);
+    assert.equal(answer[0], answer[1], "the answer is document.hasFocus()");
   });
 
   await t.test("no errors in the console", () => {
