@@ -28,6 +28,9 @@ The extension is on the
 and on [Open VSX](https://open-vsx.org/extension/hannesweisbach/pdf-live)
 (for VSCodium and other editors that use Open VSX).
 
+PDF Live also works in Restricted Mode, in a folder that VS Code does not
+trust: it runs no code from the folder, and no JavaScript in PDF files.
+
 If another PDF extension is installed, VS Code can open PDF files with that
 extension. To select the viewer:
 
