@@ -165,6 +165,15 @@ Quick Open in the PDF too, open **Keyboard Shortcuts**, search for
 
 On macOS, use `cmd+p`.
 
+## Password-protected files
+
+VS Code asks for the password when it opens the file, and the prompt names
+the file. A reload of the file uses the same password. If the prompt closes
+without a password, for example when you open Quick Open, the message over
+the pages has the button **Enter Password**: click it to get the prompt
+again. For several password-protected files, VS Code asks for one password
+after the other.
+
 ## Settings
 
 | Setting | Default | Description |

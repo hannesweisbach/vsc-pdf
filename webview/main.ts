@@ -29,7 +29,7 @@ interface SavedState {
 
 type HostMessage =
   | { type: "load"; id: number; data: Uint8Array; reload: boolean }
-  | { type: "password"; password: string | null }
+  | { type: "password"; id: number; password: string | null }
   | { type: "fileDeleted" }
   | { type: "error"; message: string }
   | { type: "toggleSidebar" }
@@ -123,7 +123,9 @@ let sidebarVisible = saved.sidebarVisible ?? true;
 let sidebarWidth = saved.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
 let tocScrollTop = saved.tocScrollTop ?? 0;
 let documentPassword: string | undefined;
-let passwordResolver: ((password: string | null) => void) | null = null;
+/** The password request that waits for an answer of the extension. */
+let pendingPassword: { id: number; resolve: (password: string | null) => void } | null = null;
+let passwordRequests = 0;
 
 const outlineView = new OutlineView(
   ui.outline,
@@ -232,9 +234,17 @@ async function openDocument(message: Extract<HostMessage, { type: "load" }>): Pr
     staging = null;
     void task?.destroy();
     const text = passwordCancelled ? "The document is password protected." : errorText(error);
+    // The password prompt can also close without an answer of the user, for
+    // example when VS Code opens Quick Open or another prompt.
+    // pdf.js has taken the bytes of the document: the extension sends the
+    // file again, and pdf.js asks for the password again.
+    const enterPassword = passwordCancelled
+      ? { label: "Enter Password", run: () => vscode.postMessage({ type: "reload" }) }
+      : undefined;
     showMessage(
       active ? `The changed file could not be loaded: ${text} The previous version is shown.` : `Cannot open the PDF: ${text}`,
       "error",
+      enterPassword,
     );
     documentLoading = false;
     vscode.postMessage({ type: "loadFailed", id: message.id, message: text, passwordCancelled });
@@ -396,11 +406,17 @@ function attachViewListeners(view: DocView): void {
   view.container.addEventListener("wheel", (event) => onWheelZoom(view, event), { passive: false });
 }
 
+/**
+ * Asks the extension for the password. A new request replaces the waiting
+ * one: the answer to an old request (for example a prompt that a reload
+ * replaced) does not answer the new one.
+ */
 function requestPassword(incorrect: boolean): Promise<string | null> {
-  passwordResolver?.(null);
+  pendingPassword?.resolve(null);
+  const id = ++passwordRequests;
   return new Promise((resolve) => {
-    passwordResolver = resolve;
-    vscode.postMessage({ type: "passwordRequest", incorrect });
+    pendingPassword = { id, resolve };
+    vscode.postMessage({ type: "passwordRequest", id, incorrect });
   });
 }
 
@@ -880,10 +896,28 @@ function isEditable(target: EventTarget | null): boolean {
 
 let messageTimer: ReturnType<typeof setTimeout> | undefined;
 
-function showMessage(text: string, kind: "info" | "warning" | "error"): void {
+/**
+ * Shows a message over the pages. A click on it hides it. `action` adds a
+ * button: a click on the button runs it and hides the message. Such a
+ * message stays at a click on its text, so that the button does not get
+ * lost.
+ */
+function showMessage(text: string, kind: "info" | "warning" | "error", action?: { label: string; run: () => void }): void {
   clearTimeout(messageTimer);
-  ui.message.textContent = text;
-  ui.message.className = kind === "info" ? "" : `pr-${kind}`;
+  ui.message.replaceChildren(text);
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "pr-message-action";
+    button.textContent = action.label;
+    button.addEventListener("click", action.run);
+    ui.message.append(" ", button);
+  }
+  ui.message.classList.toggle("pr-has-action", action !== undefined);
+  ui.message.classList.remove("pr-error", "pr-warning");
+  if (kind !== "info") {
+    ui.message.classList.add(`pr-${kind}`);
+  }
   ui.message.hidden = false;
 }
 
@@ -892,7 +926,11 @@ function hideMessage(): void {
   ui.message.hidden = true;
 }
 
-ui.message.addEventListener("click", hideMessage);
+ui.message.addEventListener("click", (event) => {
+  if (!ui.message.classList.contains("pr-has-action") || event.target instanceof HTMLButtonElement) {
+    hideMessage();
+  }
+});
 
 function errorText(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
@@ -932,8 +970,10 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
       void openDocument(message);
       break;
     case "password":
-      passwordResolver?.(message.password);
-      passwordResolver = null;
+      if (message.id === pendingPassword?.id) {
+        pendingPassword.resolve(message.password);
+        pendingPassword = null;
+      }
       break;
     case "fileDeleted":
       showMessage(active ? "The file was deleted. The last loaded version is shown." : "The file was deleted.", "warning");

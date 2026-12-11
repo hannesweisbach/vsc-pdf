@@ -3,6 +3,7 @@
 #   doc-a.pdf  base document: 6 chapters, sections, subsections
 #   doc-b.pdf  same document with a longer chapter 1 and one more section in chapter 4
 #   form.pdf   print test: a text field on a portrait page, then a landscape page
+#   encrypted.pdf  doc-a.pdf with the user password "secret" (needs qpdf)
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p fixtures build
@@ -63,8 +64,13 @@ EOF
   cp build/form.pdf fixtures/form.pdf
 }
 
+write_encrypted() {
+  qpdf --encrypt --user-password=secret --owner-password=owner --bits=256 -- fixtures/doc-a.pdf fixtures/encrypted.pdf
+}
+
 write_tex a doc-a
 write_tex b doc-b
 write_form
+write_encrypted
 rm -rf build
 ls -l fixtures

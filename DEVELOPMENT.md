@@ -88,6 +88,23 @@ functions that older Electron versions of VS Code do not have.
 
 A tab in the background does not reload. It reloads when it becomes visible.
 
+## Password prompts
+
+pdf.js asks the webview for the password. The webview asks the extension
+(`passwordRequest` with an ID), and the extension shows an input box and
+sends the answer back (`password` with the same ID). VS Code shows one input
+box at a time: a new one closes the open one, and so do Quick Open and the
+Command Palette. Thus:
+
+- The extension shows the prompts of all editors one after the other. A new
+  request of an editor, for example after a reload, closes the waiting or
+  open prompt of that editor.
+- The webview ignores an answer with an old ID.
+- A prompt that closes without a password counts as Cancel. The message
+  over the pages then has the button **Enter Password**: the webview asks
+  the extension to send the file again (`reload`). It cannot open the same
+  bytes again, because pdf.js transfers them to its worker.
+
 ## How a link with a fragment opens
 
 1. VS Code opens a link such as `file.pdf#page=5` in an editor for the URI
