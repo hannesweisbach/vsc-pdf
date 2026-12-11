@@ -48,6 +48,13 @@ const POLL_MS = 1000;
 let passwordPrompts: Promise<void> = Promise.resolve();
 
 /**
+ * A reload for a stronger reason replaces a waiting reload for a weaker one,
+ * not the other way round: "manual" reads the file even if its bytes did not
+ * change, "change" does not.
+ */
+const LOAD_PRIORITY: Record<LoadReason, number> = { change: 0, retry: 1, manual: 2, initial: 3 };
+
+/**
  * Connects one webview panel to one PdfDocument: reads the file, sends the
  * bytes to the webview and sends them again when the file changes.
  */
@@ -336,7 +343,9 @@ export class PdfPreview {
       return;
     }
     if (this.reading) {
-      this.readAgain = reason;
+      if (!this.readAgain || LOAD_PRIORITY[reason] > LOAD_PRIORITY[this.readAgain]) {
+        this.readAgain = reason;
+      }
       return;
     }
     this.reading = true;
