@@ -114,6 +114,10 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
           this.findPreview(file, (preview) => preview.panel.active)?.showFragment(fragment);
         }
       }
+    } catch (error) {
+      // For example, the file of the link does not exist.
+      const name = file.path.slice(file.path.lastIndexOf("/") + 1);
+      void vscode.window.showErrorMessage(`Cannot open ${name}#${fragment}: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       panel.dispose();
     }

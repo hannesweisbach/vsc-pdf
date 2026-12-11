@@ -700,6 +700,26 @@ test("links with a fragment", async (t) => {
       ["load"],
     );
   });
+
+  await t.test("a link that VS Code cannot open shows an error", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    vscode.commands.handlers.set("vscode.openWith", async () => {
+      throw new Error("The editor could not be opened.");
+    });
+    const errors = vscode.window.errors.length;
+    try {
+      const link = openLink("page=2", { viewColumn: 5 });
+      await linkClosed(link);
+      await sleep(50);
+    } finally {
+      vscode.commands.handlers.set("vscode.openWith", openWith);
+      process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(vscode.window.errors.slice(errors), ["Cannot open doc.pdf#page=2: The editor could not be opened."]);
+    assert.deepEqual(unhandled, [], "no unhandled rejection in the extension host");
+  });
 });
 
 test("password prompts: one at a time, each for the latest request of its editor", async (t) => {
