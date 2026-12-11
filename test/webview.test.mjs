@@ -728,6 +728,29 @@ test("webview", async (t) => {
     await settle();
   });
 
+  await t.test("keys typed into a form field are text, not shortcuts", async () => {
+    await load(pdfForm, true);
+    await settle();
+    const field = page.locator(".pr-viewer-container:not(.pr-staging) .textWidgetAnnotation input").first();
+    // The focus scrolls the field into view: the page of the field is the current one.
+    await field.fill("");
+    await settle();
+    const before = await snapshot();
+    // Real key events: n, j, p, k, +, = and - are shortcuts on the pages.
+    await field.pressSequentially("john 555-1234 n=+k");
+    assert.equal(await field.inputValue(), "john 555-1234 n=+k");
+    const after = await snapshot();
+    assert.equal(after.page, before.page, "no other page");
+    assert.equal(after.scale, before.scale, "no other zoom");
+
+    // On the pages, the keys are shortcuts again.
+    await page.locator(".pr-viewer-container:not(.pr-staging)").focus();
+    await page.keyboard.press("n");
+    await page.waitForFunction(() => document.getElementById("pr-page").value === "2");
+    await load(pdfA, true);
+    await settle();
+  });
+
   /**
    * Opens the print page of a job in a new tab. window.print() of every frame
    * is replaced: it counts the calls.

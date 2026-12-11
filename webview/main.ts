@@ -837,8 +837,15 @@ window.addEventListener("keydown", (event) => {
     find(true, event.shiftKey);
     return;
   }
-  // Single-key shortcuts only when the focus is on the pages.
-  if (!active || mod || event.altKey || !active.container.contains(document.activeElement)) {
+  // Single-key shortcuts only when the focus is on the pages, and not in a
+  // form field of the document: there the keys type text or select options.
+  if (
+    !active ||
+    mod ||
+    event.altKey ||
+    !active.container.contains(document.activeElement) ||
+    isEditable(event.target)
+  ) {
     return;
   }
   switch (event.key) {
@@ -863,6 +870,11 @@ window.addEventListener("keydown", (event) => {
   userNavigated();
   event.preventDefault();
 });
+
+/** Whether the keys typed into this element are its own: a form field or editable text. */
+function isEditable(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"));
+}
 
 // ------------------------------------------------------------------ messages
 
