@@ -122,7 +122,12 @@ const vscode = {
           throw new FileSystemError("FileNotFound");
         }
       },
+      /** Time that readFile() takes, in milliseconds. */
+      readDelay: 0,
       async readFile(uri) {
+        if (vscode.workspace.fs.readDelay > 0) {
+          await sleep(vscode.workspace.fs.readDelay);
+        }
         try {
           return new Uint8Array(readFileSync(uri.fsPath));
         } catch {
@@ -757,6 +762,43 @@ test("password prompts: one at a time, each for the latest request of its editor
   await waitFor(() => passwords(b).length === 3, 1000, "the answer");
   assert.deepEqual(passwords(b)[2], { type: "password", id: 3, password: "secret b" });
   assert.equal(boxes.length, 0);
+});
+
+test("a reload that the viewer asks for while the file is read is not lost", async (t) => {
+  const { PdfEditorProvider, PrintServer } = await loadModule();
+  const folder = mkdtempSync(join(tmpdir(), "pdf-live-test-"));
+  const file = join(folder, "doc.pdf");
+  writeFileSync(file, pdfA);
+  const printServer = new PrintServer(join(root, "dist", "webview"));
+  const provider = new PdfEditorProvider(Uri.file(root), printServer);
+  const document = provider.openCustomDocument(Uri.file(file));
+  const watcher = watchers.at(-1);
+  const panel = createPanel();
+  provider.resolveCustomEditor(document, panel);
+  t.after(() => {
+    vscode.workspace.fs.readDelay = 0;
+    panel.dispose();
+    document.dispose();
+    printServer.dispose();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const loads = () => panel.webview.posted.filter((m) => m.type === "load");
+  panel.receive({ type: "ready" });
+  await waitFor(() => loads().length === 1, 1000, "initial load");
+
+  // The viewer asks for a reload (Enter Password, as Reload Document) twice
+  // while the file is read. Then a change event comes, but the bytes are the
+  // same: the change alone would not load them again.
+  vscode.workspace.fs.readDelay = 300;
+  panel.receive({ type: "reload" });
+  await sleep(20);
+  panel.receive({ type: "reload" });
+  watcher.change.fire(Uri.file(file));
+  await sleep(RELOAD_DELAY + 50);
+  vscode.workspace.fs.readDelay = 0;
+  await waitFor(() => loads().length === 3, 2000, "both reloads");
+  await sleep(100);
+  assert.equal(loads().length, 3, "the change does not load the same bytes once more");
 });
 
 test("the browser saves the printed document with its file name", async (t) => {

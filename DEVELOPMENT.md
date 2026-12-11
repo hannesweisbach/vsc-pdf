@@ -88,6 +88,10 @@ functions that older Electron versions of VS Code do not have.
 
 A tab in the background does not reload. It reloads when it becomes visible.
 
+A reload that comes while the extension reads the file waits until the read
+is done. Of several waiting reloads, the strongest stays: **Reload Document**
+also loads unchanged content, a change event does not.
+
 ## Password prompts
 
 pdf.js asks the webview for the password. The webview asks the extension
