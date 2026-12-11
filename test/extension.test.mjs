@@ -79,11 +79,24 @@ class FileSystemError extends Error {
   }
 }
 
+class CancellationTokenSource {
+  #cancelled = new EventEmitter();
+  token = { isCancellationRequested: false, onCancellationRequested: this.#cancelled.event };
+  cancel() {
+    if (!this.token.isCancellationRequested) {
+      this.token.isCancellationRequested = true;
+      this.#cancelled.fire();
+    }
+  }
+  dispose() {}
+}
+
 const watchers = [];
 const vscode = {
   EventEmitter,
   Uri,
   FileSystemError,
+  CancellationTokenSource,
   RelativePattern: class {
     constructor(base, pattern) {
       this.base = base;
@@ -117,6 +130,8 @@ const vscode = {
         }
       },
     },
+    /** As VS Code for a file outside the workspace: the full path. */
+    asRelativePath: (uri) => (typeof uri === "string" ? uri : uri.fsPath),
     getConfiguration: () => ({ get: (key, fallback) => (key === "reloadDelay" ? RELOAD_DELAY : fallback) }),
   },
   TabInputCustom: class {
@@ -142,6 +157,24 @@ const vscode = {
     async showWarningMessage(text) {
       vscode.window.warnings.push(text);
       return vscode.window.warningAnswer;
+    },
+    /** The open input boxes. A test closes one with its answer(), undefined for no input. */
+    inputBoxes: [],
+    showInputBox(options, token) {
+      return new Promise((resolve) => {
+        const box = {
+          options,
+          answer(value) {
+            const index = vscode.window.inputBoxes.indexOf(box);
+            if (index >= 0) {
+              vscode.window.inputBoxes.splice(index, 1);
+              resolve(value);
+            }
+          },
+        };
+        vscode.window.inputBoxes.push(box);
+        token?.onCancellationRequested(() => box.answer(undefined));
+      });
     },
   },
   env: {
@@ -662,6 +695,68 @@ test("links with a fragment", async (t) => {
       ["load"],
     );
   });
+});
+
+test("password prompts: one at a time, each for the latest request of its editor", async (t) => {
+  const { PdfEditorProvider, PrintServer } = await loadModule();
+  const folder = mkdtempSync(join(tmpdir(), "pdf-live-test-"));
+  const printServer = new PrintServer(join(root, "dist", "webview"));
+  const provider = new PdfEditorProvider(Uri.file(root), printServer);
+  const editors = [];
+  const open = (name) => {
+    const path = join(folder, name);
+    writeFileSync(path, pdfA);
+    const document = provider.openCustomDocument(Uri.file(path));
+    const panel = createPanel();
+    provider.resolveCustomEditor(document, panel);
+    editors.push({ document, panel });
+    return panel;
+  };
+  t.after(() => {
+    for (const { panel, document } of editors) {
+      panel.dispose();
+      document.dispose();
+    }
+    printServer.dispose();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const boxes = vscode.window.inputBoxes;
+  const shows = (title) => boxes.length === 1 && boxes[0].options.title === title;
+  const passwords = (panel) => panel.webview.posted.filter((m) => m.type === "password");
+
+  // Two password-protected PDFs, restored side by side: VS Code shows one
+  // input box at a time, and a second one would close the first.
+  const a = open("a.pdf");
+  const b = open("b.pdf");
+  a.receive({ type: "passwordRequest", id: 1, incorrect: false });
+  b.receive({ type: "passwordRequest", id: 1, incorrect: false });
+  await waitFor(() => shows("a.pdf"), 1000, "the prompt of a.pdf");
+  await sleep(50);
+  assert.equal(boxes.length, 1, "one prompt at a time");
+  assert.equal(boxes[0].options.prompt, `Enter the password of ${join(folder, "a.pdf")}.`, "the prompt names the file");
+  boxes[0].answer("secret a");
+  await waitFor(() => shows("b.pdf"), 1000, "then the prompt of b.pdf");
+  assert.deepEqual(passwords(a), [{ type: "password", id: 1, password: "secret a" }]);
+
+  // A new request of b.pdf, for example after a reload, closes its prompt.
+  b.receive({ type: "passwordRequest", id: 2, incorrect: true });
+  await waitFor(() => boxes.length === 1 && /^Incorrect password/.test(boxes[0].options.prompt), 1000, "the new prompt");
+  assert.equal(boxes[0].options.prompt, `Incorrect password. Enter the password of ${join(folder, "b.pdf")}.`);
+  assert.deepEqual(passwords(b), [{ type: "password", id: 1, password: null }], "the answer to the closed prompt");
+  boxes[0].answer(undefined); // closed without a password
+  await waitFor(() => passwords(b).length === 2, 1000, "the answer");
+  assert.deepEqual(passwords(b)[1], { type: "password", id: 2, password: null });
+
+  // A closed editor closes its prompt, and the next prompt shows.
+  a.receive({ type: "passwordRequest", id: 2, incorrect: false });
+  b.receive({ type: "passwordRequest", id: 3, incorrect: false });
+  await waitFor(() => shows("a.pdf"), 1000, "the prompt of a.pdf");
+  a.dispose();
+  await waitFor(() => shows("b.pdf"), 1000, "the prompt of b.pdf");
+  boxes[0].answer("secret b");
+  await waitFor(() => passwords(b).length === 3, 1000, "the answer");
+  assert.deepEqual(passwords(b)[2], { type: "password", id: 3, password: "secret b" });
+  assert.equal(boxes.length, 0);
 });
 
 test("the browser saves the printed document with its file name", async (t) => {

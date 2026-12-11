@@ -194,7 +194,11 @@ test("webview", async (t) => {
       id,
       { timeout: 15000 },
     );
-    return page.evaluate((id) => window.__posted.find((m) => m.id === id), id);
+    // Password requests have IDs of their own.
+    return page.evaluate(
+      (id) => window.__posted.find((m) => (m.type === "loaded" || m.type === "loadFailed") && m.id === id),
+      id,
+    );
   }
   const pdfA = readFileSync(join(fixtures, "doc-a.pdf"));
   const pdfB = readFileSync(join(fixtures, "doc-b.pdf"));
@@ -749,6 +753,54 @@ test("webview", async (t) => {
     await page.waitForFunction(() => document.getElementById("pr-page").value === "2");
     await load(pdfA, true);
     await settle();
+  });
+
+  await t.test("a password prompt that closed without a password can be opened again", async () => {
+    const pdfEncrypted = readFileSync(join(fixtures, "encrypted.pdf"));
+    const requests = () => page.evaluate(() => window.__posted.filter((m) => m.type === "passwordRequest"));
+    const answer = (id, password) => page.evaluate((m) => window.postMessage(m, "*"), { type: "password", id, password });
+    const known = (await requests()).length;
+    const waitForRequest = async (count) => {
+      await page.waitForFunction((n) => window.__posted.filter((m) => m.type === "passwordRequest").length === n, count);
+      return (await requests()).at(-1);
+    };
+
+    // VS Code closes the prompt, for example for Quick Open.
+    const loading = load(pdfEncrypted, true);
+    const first = await waitForRequest(known + 1);
+    assert.equal(first.incorrect, false);
+    await answer(first.id, null);
+    const failed = await loading;
+    assert.equal(failed.type, "loadFailed");
+    assert.equal(failed.passwordCancelled, true, "the extension does not retry by itself");
+    assert.match(await page.textContent("#pr-message"), /password protected/);
+    // A click on the text does not hide the message with its button.
+    const box = await page.locator("#pr-message").boundingBox();
+    await page.mouse.click(box.x + 20, box.y + box.height / 2);
+    assert.equal(await page.isVisible("#pr-message .pr-message-action"), true);
+
+    // Enter Password asks the extension to send the file again, and pdf.js
+    // asks for the password again.
+    await page.click("#pr-message .pr-message-action");
+    assert.equal(await page.isHidden("#pr-message"), true, "the button hides the message");
+    assert.equal(await page.evaluate(() => window.__posted.at(-1).type), "reload");
+    const again = load(pdfEncrypted, true);
+    const againId = nextId - 1;
+    const second = await waitForRequest(known + 2);
+    assert.notEqual(second.id, first.id);
+    // A late answer to the closed prompt does not answer the new one.
+    await answer(first.id, "secret");
+    await settle(300);
+    const finished = (id) =>
+      page.evaluate((id) => window.__posted.some((m) => (m.type === "loaded" || m.type === "loadFailed") && m.id === id), id);
+    assert.equal(await finished(againId), false, "still waiting for the password");
+    await answer(second.id, "secret");
+    assert.equal((await again).type, "loaded");
+    await settle();
+    const encryptedPages = (await snapshot()).pageCount;
+    await load(pdfA, true);
+    await settle();
+    assert.equal(encryptedPages, (await snapshot()).pageCount, "the document of doc-a.pdf");
   });
 
   /**

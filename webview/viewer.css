@@ -302,6 +302,26 @@ body.pr-resizing * {
   display: none;
 }
 
+.pr-message-action {
+  margin-left: 8px;
+  padding: 2px 8px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 2px;
+  font: inherit;
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+  cursor: pointer;
+}
+
+.pr-message-action:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+
+.pr-message-action:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 2px;
+}
+
 /* ---------------------------------------------------------------- TOC tree */
 
 .pr-toc-empty {

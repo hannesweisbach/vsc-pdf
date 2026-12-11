@@ -12,7 +12,8 @@ type WebviewMessage =
   | { type: "ready" }
   | { type: "loaded"; id: number }
   | { type: "loadFailed"; id: number; message: string; passwordCancelled: boolean }
-  | { type: "passwordRequest"; incorrect: boolean }
+  | { type: "passwordRequest"; id: number; incorrect: boolean }
+  | { type: "reload" }
   | { type: "openExternal"; url: string }
   | { type: "history"; canGoBack: boolean; canGoForward: boolean }
   | { type: "focus"; focused: boolean }
@@ -39,6 +40,14 @@ const FAILED_RETRY_MAX = 3;
 const POLL_MS = 1000;
 
 /**
+ * The password prompts of all editors, one after the other: VS Code shows one
+ * input box at a time, and a new one closes the open one. Two password
+ * protected PDFs that VS Code restores side by side would close each other's
+ * prompt.
+ */
+let passwordPrompts: Promise<void> = Promise.resolve();
+
+/**
  * Connects one webview panel to one PdfDocument: reads the file, sends the
  * bytes to the webview and sends them again when the file changes.
  */
@@ -61,6 +70,9 @@ export class PdfPreview {
 
   private reading = false;
   private readAgain: LoadReason | undefined;
+
+  /** Closes the password prompt of this editor, waiting or open. */
+  private passwordPrompt: vscode.CancellationTokenSource | undefined;
 
   private loadId = 0;
   /** The last content sent to the webview. */
@@ -146,6 +158,7 @@ export class PdfPreview {
 
   private dispose(): void {
     this.disposed = true;
+    this.passwordPrompt?.cancel();
     clearTimeout(this.retryTimer);
     this.updatePolling();
     for (const d of this.disposables) {
@@ -185,16 +198,12 @@ export class PdfPreview {
           this.scheduleRetry(FAILED_RETRY_MS);
         }
         break;
-      case "passwordRequest": {
-        const password = await vscode.window.showInputBox({
-          title: this.fileName(),
-          prompt: message.incorrect ? "Incorrect password. Enter the password of this PDF." : "Enter the password of this PDF.",
-          password: true,
-          ignoreFocusOut: true,
-        });
-        this.post({ type: "password", password: password ?? null });
+      case "passwordRequest":
+        this.askPassword(message.id, message.incorrect);
         break;
-      }
+      case "reload":
+        this.reload();
+        break;
       case "history":
         this.history = { canGoBack: message.canGoBack, canGoForward: message.canGoForward };
         this.onDidChangeStateEmitter.fire();
@@ -387,6 +396,41 @@ export class PdfPreview {
     this.sent = { id, hash };
     // Copy into a new buffer: a Node Buffer can be a view into a larger pool.
     this.post({ type: "load", id, data: new Uint8Array(data), reload: reason !== "initial" });
+  }
+
+  /**
+   * Asks for the password of the document, after the prompts of other
+   * editors. A new request of the webview replaces the request before it: its
+   * document has gone, for example after a reload.
+   */
+  private askPassword(id: number, incorrect: boolean): void {
+    this.passwordPrompt?.cancel();
+    const prompt = new vscode.CancellationTokenSource();
+    this.passwordPrompt = prompt;
+    const ask = async () => {
+      let password: string | undefined;
+      if (!prompt.token.isCancellationRequested) {
+        // The path tells files with the same name apart, also in other tabs.
+        const path = vscode.workspace.asRelativePath(this.document.uri);
+        password = await vscode.window.showInputBox(
+          {
+            title: this.fileName(),
+            prompt: `${incorrect ? "Incorrect password. " : ""}Enter the password of ${path}.`,
+            password: true,
+            ignoreFocusOut: true,
+          },
+          prompt.token,
+        );
+      }
+      if (this.passwordPrompt === prompt) {
+        this.passwordPrompt = undefined;
+      }
+      prompt.dispose();
+      // The webview ignores the answer to a replaced request.
+      this.post({ type: "password", id, password: password ?? null });
+    };
+    const turn = passwordPrompts.then(ask);
+    passwordPrompts = turn.catch(() => undefined);
   }
 
   private fileName(): string {
