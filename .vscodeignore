@@ -10,3 +10,5 @@ tsconfig.json
 .gitignore
 DEVELOPMENT.md
 examples/**
+images/make-icon.mjs
+images/icon.svg

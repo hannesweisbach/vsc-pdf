@@ -49,6 +49,23 @@ cd examples
 pdflatex example.tex && pdflatex example.tex
 ```
 
+## Icon
+
+`images/icon.png` is the icon in the Marketplace and in the Extensions view.
+`images/make-icon.mjs` draws it as SVG: a sheet with "PDF", turned a little,
+in a ring of two arrows that chase each other. Change the script, then write
+the SVG and the PNG again. `rsvg-convert` is part of librsvg (Debian and
+Ubuntu: `librsvg2-bin`, Homebrew: `librsvg`).
+
+```sh
+node images/make-icon.mjs images/icon.svg
+rsvg-convert -w 256 -h 256 images/icon.svg -o images/icon.png
+```
+
+The colours are blue and orange from the Okabe-Ito palette: they stay
+different for all types of colour blindness. Look at the icon also at 40
+and 28 pixels, on a light and on a dark background.
+
 ## Source layout
 
 | Path | Content |
