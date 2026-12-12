@@ -5,6 +5,7 @@
   "version": "0.2.0",
   "publisher": "hannesweisbach",
   "license": "MIT",
+  "icon": "images/icon.png",
   "private": true,
   "repository": {
     "type": "git",
