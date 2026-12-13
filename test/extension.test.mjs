@@ -92,6 +92,16 @@ class CancellationTokenSource {
 }
 
 const watchers = [];
+/** The settings of the fake "vscode": values by full name and scope, as inspect() gives them. */
+const settings = {
+  values: {},
+  /** [name, value, target] of the calls of update(). */
+  updates: [],
+  /** The error that update() throws, for example for a settings file with errors. */
+  updateError: null,
+  changed: new EventEmitter(),
+};
+
 const vscode = {
   EventEmitter,
   Uri,
@@ -137,8 +147,33 @@ const vscode = {
     },
     /** As VS Code for a file outside the workspace: the full path. */
     asRelativePath: (uri) => (typeof uri === "string" ? uri : uri.fsPath),
-    getConfiguration: () => ({ get: (key, fallback) => (key === "reloadDelay" ? RELOAD_DELAY : fallback) }),
+    getConfiguration: (section) => {
+      const name = (key) => `${section}.${key}`;
+      return {
+        get: (key, fallback) => {
+          if (name(key) === "pdfLive.reloadDelay") {
+            return RELOAD_DELAY;
+          }
+          const value = settings.values[name(key)];
+          return value?.workspaceValue ?? value?.globalValue ?? fallback;
+        },
+        inspect: (key) => ({ key: name(key), ...settings.values[name(key)] }),
+        async update(key, value, target) {
+          if (settings.updateError) {
+            throw settings.updateError;
+          }
+          settings.updates.push([name(key), value, target]);
+          const values = (settings.values[name(key)] ??= {});
+          values[target === vscode.ConfigurationTarget.Global ? "globalValue" : "workspaceValue"] = value;
+          settings.changed.fire({
+            affectsConfiguration: (s) => name(key) === s || name(key).startsWith(`${s}.`),
+          });
+        },
+      };
+    },
+    onDidChangeConfiguration: (listener) => settings.changed.event(listener),
   },
+  ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
   TabInputCustom: class {
     constructor(uri, viewType) {
       this.uri = uri;
@@ -385,11 +420,14 @@ test("extension host", async (t) => {
     assert.match(html, new RegExp(`<script nonce="${nonce}" type="module"`));
     assert.match(html, /"workerUrl":"https:\/\/resource\.test[^"]*pdf\.worker\.min\.mjs"/);
     assert.match(html, /<title>doc \[1\]\.pdf<\/title>/);
+    assert.match(html, /"commentsLocation":"left"/);
   });
 
   await t.test("ready -> initial load with the file content", async () => {
     panel.receive({ type: "ready" });
     await waitFor(() => loads().length === 1, 1000, "initial load");
+    // In case the setting changed while the webview loaded.
+    assert.deepEqual(posted[0], { type: "commentsLocation", side: "left" });
     assert.equal(lastLoad().reload, false);
     assert.deepEqual(Buffer.from(lastLoad().data), pdfA);
     ack();
@@ -500,6 +538,57 @@ test("extension host", async (t) => {
   await t.test("the Go Back command posts a navigate message", () => {
     provider.activePreview.navigate("back");
     assert.deepEqual(posted.at(-1), { type: "navigate", direction: "back" });
+  });
+
+  await t.test("the Toggle Comments command posts a toggleComments message", () => {
+    provider.activePreview.toggleComments();
+    assert.deepEqual(posted.at(-1), { type: "toggleComments" });
+  });
+
+  await t.test("Move to Right Sidebar changes the setting, and every viewer is told", async () => {
+    const other = createPanel({ active: false });
+    provider.resolveCustomEditor(document, other);
+    try {
+      // The messages after this point. The webview of `panel` has had one on "ready".
+      const start = new Map([panel, other].map((p) => [p, p.webview.posted.length]));
+      const told = (p) => p.webview.posted.slice(start.get(p)).filter((m) => m.type === "commentsLocation");
+      panel.receive({ type: "moveComments", side: "right" });
+      await waitFor(() => told(panel).length === 1, 1000, "commentsLocation");
+      assert.deepEqual(settings.updates, [["pdfLive.comments.location", "right", vscode.ConfigurationTarget.Global]]);
+      assert.deepEqual(told(panel), [{ type: "commentsLocation", side: "right" }]);
+      assert.deepEqual(told(other), [{ type: "commentsLocation", side: "right" }]);
+
+      // A new viewer starts with the comments on the right.
+      const third = createPanel({ active: false });
+      provider.resolveCustomEditor(document, third);
+      assert.match(third.webview.html, /"commentsLocation":"right"/);
+      third.dispose();
+
+      // A value in the workspace settings takes precedence: it changes there.
+      settings.values["pdfLive.comments.location"].workspaceValue = "right";
+      panel.receive({ type: "moveComments", side: "left" });
+      await waitFor(() => told(panel).length === 2, 1000, "commentsLocation");
+      assert.deepEqual(settings.updates.at(-1), ["pdfLive.comments.location", "left", vscode.ConfigurationTarget.Workspace]);
+      assert.deepEqual(told(other).at(-1), { type: "commentsLocation", side: "left" });
+      assert.deepEqual(settings.values["pdfLive.comments.location"], { globalValue: "right", workspaceValue: "left" });
+
+      // Other settings do not move the comments.
+      settings.changed.fire({ affectsConfiguration: (s) => s === "pdfLive.reloadDelay" || s === "pdfLive" });
+      assert.equal(told(panel).length, 2);
+
+      // A settings file with errors: VS Code cannot write it.
+      settings.updateError = new Error("Unable to write into user settings.");
+      panel.receive({ type: "moveComments", side: "right" });
+      await waitFor(() => vscode.window.errors.length > 0, 1000, "error message");
+      assert.match(vscode.window.errors.at(-1), /^Cannot move the comments: Unable to write into user settings\.$/);
+      assert.equal(told(panel).length, 2);
+    } finally {
+      settings.updateError = null;
+      vscode.window.errors.length = 0;
+      delete settings.values["pdfLive.comments.location"];
+      settings.updates.length = 0;
+      other.dispose();
+    }
   });
 
   await t.test("the Print command asks the webview for the document", () => {
@@ -653,9 +742,9 @@ test("links with a fragment", async (t) => {
     // target in place of the saved position.
     assert.deepEqual(
       panel.webview.posted.map((m) => m.type),
-      ["showFragment", "load"],
+      ["commentsLocation", "showFragment", "load"],
     );
-    assert.deepEqual(panel.webview.posted[0], { type: "showFragment", fragment: "page=5" });
+    assert.deepEqual(panel.webview.posted[1], { type: "showFragment", fragment: "page=5" });
     vscode.window.tabGroups.all = [];
   });
 
@@ -697,7 +786,7 @@ test("links with a fragment", async (t) => {
     await waitFor(() => opened[2].panel.webview.posted.some((m) => m.type === "load"), 1000, "load");
     assert.deepEqual(
       opened[2].panel.webview.posted.map((m) => m.type),
-      ["load"],
+      ["commentsLocation", "load"],
     );
   });
 

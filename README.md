@@ -3,6 +3,8 @@
 A PDF viewer for VS Code, based on [pdf.js](https://mozilla.github.io/pdf.js/).
 
 - The sidebar shows the table of contents (the PDF outline) when a PDF opens.
+- The sidebar also shows the comments of the PDF: notes, highlights and other
+  markup. A click on a comment goes to it.
 - When the PDF file changes on disk, the viewer loads it again.
 - After the reload, the view shows the same page at the same scroll position
   and zoom level.
@@ -12,8 +14,8 @@ A PDF viewer for VS Code, based on [pdf.js](https://mozilla.github.io/pdf.js/).
 Other functions: page numbers in the TOC, a mark on the TOC entry of the
 section in view, page navigation, Back and Forward, zoom (toolbar, Ctrl + mouse
 wheel), find (Ctrl+F, Enter, Shift+Enter), links in the PDF, links to a page of
-the PDF (`file.pdf#page=5`), password-protected files, a resizable sidebar,
-print (Ctrl+P) through the web browser.
+the PDF (`file.pdf#page=5`), password-protected files, resizable sidebars on
+the left and right, print (Ctrl+P) through the web browser.
 
 ## Install
 
@@ -97,10 +99,37 @@ parameters, join them with `&`, for example `#page=5&zoom=150`.
 | `[4,{"name":"Fit"}]` | An explicit destination in JSON. The first value is the page index, which starts at 0. |
 | `search=word1 word2` | Finds each word and marks all matches. A space can also be written as `+` or `%20`. |
 | `search=word1 word2&phrase=true` | Finds the phrase "word1 word2". |
-| `pagemode=bookmarks` | Shows the sidebar with the TOC. `pagemode=none` hides the sidebar. The values `thumbs`, `attachments` and `layers` have no effect, because the sidebar shows only the TOC. |
+| `pagemode=bookmarks` | Shows the sidebar with the TOC. `pagemode=none` hides the sidebar with the TOC. The values `thumbs`, `attachments` and `layers` have no effect, because the viewer has no thumbnails, attachments or layers. |
 
 Coordinates are in PDF units (1/72 inch), with the origin at the bottom left
 corner of the page. Without `page`, `zoom` applies to the page on screen.
+
+## Comments
+
+If the PDF has comments, the sidebar has the tab **Comments**. The tab shows
+the number of comments. Comments are notes, highlights, underlines, strikeouts
+and other markup annotations, for example from Adobe Acrobat, Okular or the
+LaTeX package pdfcomment.
+
+- Each comment shows its author, date and page, the marked text and the text
+  of the comment. Replies are below the comment that they reply to.
+- A click on a comment goes to its location in the PDF and marks the location
+  for a moment. **Go Back** returns to the previous location.
+- A click on a comment in the PDF selects the comment in the list.
+- In the list, the arrow keys, Home and End move from comment to comment.
+  Enter goes to the comment in the PDF.
+- Hidden annotations, links and form fields are not in the list.
+
+The comments can be in the left sidebar, as a tab next to the table of
+contents, or in a sidebar on the right. To move them to the other side, click
+the button in the header of the comments. The button changes the setting
+`pdfLive.comments.location`, so all PDF Live viewers move the comments. If the
+workspace settings contain the setting, the button changes it there.
+Otherwise, it changes the user settings.
+
+**PDF Live: Toggle Comments** shows and hides the comments.
+
+The viewer cannot add, change or delete comments.
 
 ## Reload
 
@@ -183,14 +212,16 @@ after the other.
 | --- | --- | --- |
 | `pdfLive.defaultZoom` | `auto` | Zoom level when a PDF is opened for the first time: `auto`, `page-width`, `page-fit` or `page-actual`. |
 | `pdfLive.reloadDelay` | `300` | Time in ms without further file change events before the reload starts. |
+| `pdfLive.comments.location` | `left` | The sidebar that shows the comments: `left` (a tab next to the table of contents) or `right`. |
 
 Commands: **PDF Live: Reload Document**, **PDF Live: Toggle Table of
-Contents**, **PDF Live: Go Back**, **PDF Live: Go Forward**, **PDF Live: Print
-in Browser**.
+Contents**, **PDF Live: Toggle Comments**, **PDF Live: Go Back**, **PDF Live:
+Go Forward**, **PDF Live: Print in Browser**.
 
 ## Limitations
 
-- No thumbnails, no saving of form fields or annotations.
+- No thumbnails. The viewer cannot save form fields, and cannot add or change
+  comments.
 - Printing needs a web browser that can show PDF files.
 - A link in a PDF to a local file, for example `\href{other.pdf#page=3}{text}`
   in LaTeX, has no effect.

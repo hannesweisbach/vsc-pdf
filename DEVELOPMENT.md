@@ -26,11 +26,12 @@ npm test             # CHROME_PATH=/path/to/chrome selects the browser
 ```
 
 - `test/extension.test.mjs` tests the extension host code (watcher events,
-  `%%EOF` check, poll, hidden tabs, links with a fragment) with a stand-in for
-  the `vscode` module.
+  `%%EOF` check, poll, hidden tabs, links with a fragment, the setting of the
+  comments) with a stand-in for the `vscode` module.
 - `test/webview.test.mjs` loads the webview page in Chrome, from a different
   origin than its resources as in VS Code, and checks the reload behaviour,
-  the link fragments, the print page and the sidebars. The print test needs
+  the link fragments, the print page, the sidebars and the comments. The
+  comments are in `test/fixtures/comments.pdf`. The print test needs
   the PDF viewer of Chrome: use Chrome, not `chrome-headless-shell`.
   Without `CHROME_PATH` the test uses a Chrome from `~/.cache/puppeteer` or
   `/usr/bin/google-chrome`.
@@ -41,7 +42,7 @@ npm test             # CHROME_PATH=/path/to/chrome selects the browser
 
 `examples/example.pdf` is a document to try the viewer by hand. Each section
 shows one function: TOC, links with Back and Forward, find, form fields,
-print, a landscape page and the live reload. The footer of each page
+comments, print, a landscape page and the live reload. The footer of each page
 shows the time of the build, so you can see when the viewer reloads.
 
 ```sh
@@ -61,6 +62,7 @@ pdflatex example.tex && pdflatex example.tex
 | `webview/docView.ts` | One pdf.js viewer for one loaded document |
 | `webview/sidebar.ts` | Sidebar on the left or right: panels, tabs, show and hide, width |
 | `webview/outline.ts` | TOC tree |
+| `webview/comments.ts` | Comments: reads the annotations of a document, the list in the sidebar |
 | `webview/history.ts` | Positions for Back and Forward |
 | `src/printServer.ts` | Local web server for the print page |
 | `webview/print.ts` | Print page in the browser: shows the document, opens the print dialog |

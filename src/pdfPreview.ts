@@ -17,7 +17,11 @@ type WebviewMessage =
   | { type: "openExternal"; url: string }
   | { type: "history"; canGoBack: boolean; canGoForward: boolean }
   | { type: "focus"; focused: boolean }
-  | { type: "print"; data: Uint8Array };
+  | { type: "print"; data: Uint8Array }
+  | { type: "moveComments"; side: Side };
+
+/** A sidebar of the viewer. */
+type Side = "left" | "right";
 
 /** Whether the webview has positions for Back and Forward. */
 export interface HistoryState {
@@ -129,6 +133,11 @@ export class PdfPreview {
         }
       }),
       panel.onDidDispose(() => this.dispose()),
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration("pdfLive.comments.location")) {
+          this.post({ type: "commentsLocation", side: commentsLocation() });
+        }
+      }),
     );
   }
 
@@ -140,6 +149,10 @@ export class PdfPreview {
 
   toggleSidebar(): void {
     this.post({ type: "toggleSidebar" });
+  }
+
+  toggleComments(): void {
+    this.post({ type: "toggleComments" });
   }
 
   navigate(direction: "back" | "forward"): void {
@@ -184,6 +197,8 @@ export class PdfPreview {
     switch (message.type) {
       case "ready":
         this.ready = true;
+        // A change of the setting while the webview loaded did not reach it.
+        this.post({ type: "commentsLocation", side: commentsLocation() });
         if (this.fragment !== undefined) {
           // Before the first load, so that the target replaces the saved position.
           this.post({ type: "showFragment", fragment: this.fragment });
@@ -221,6 +236,9 @@ export class PdfPreview {
         break;
       case "print":
         await this.openPrintPage(message);
+        break;
+      case "moveComments":
+        await setCommentsLocation(message.side === "right" ? "right" : "left");
         break;
       case "openExternal": {
         let uri: vscode.Uri;
@@ -459,7 +477,31 @@ export class PdfPreview {
       nonce,
       title: this.fileName(),
       defaultZoom: settings.get<string>("defaultZoom", "auto"),
+      commentsLocation: commentsLocation(),
     });
+  }
+}
+
+/** The sidebar of the comments: the setting pdfLive.comments.location. */
+function commentsLocation(): Side {
+  return vscode.workspace.getConfiguration("pdfLive").get<string>("comments.location") === "right" ? "right" : "left";
+}
+
+/**
+ * Changes the setting pdfLive.comments.location. Every viewer then gets the
+ * message "commentsLocation". A value in the workspace settings takes
+ * precedence over the user settings, so the value changes where it is set.
+ */
+async function setCommentsLocation(side: Side): Promise<void> {
+  const settings = vscode.workspace.getConfiguration("pdfLive");
+  const target =
+    settings.inspect("comments.location")?.workspaceValue !== undefined
+      ? vscode.ConfigurationTarget.Workspace
+      : vscode.ConfigurationTarget.Global;
+  try {
+    await settings.update("comments.location", side, target);
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Cannot move the comments: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

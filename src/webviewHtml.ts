@@ -13,6 +13,8 @@ export interface WebviewHtmlOptions {
   title: string;
   /** Value of the setting pdfLive.defaultZoom. */
   defaultZoom: string;
+  /** Value of the setting pdfLive.comments.location. */
+  commentsLocation: "left" | "right";
   /** Additional elements at the end of <head>. Used by the browser test only. */
   headExtra?: string;
 }
@@ -27,6 +29,7 @@ export function buildWebviewHtml(options: WebviewHtmlOptions): string {
     wasmUrl: folder("wasm"),
     imageResourcesPath: folder("images"),
     defaultZoom: options.defaultZoom,
+    commentsLocation: options.commentsLocation,
   };
   // Escape "<" so that no string in the JSON can close the script element.
   const configJson = JSON.stringify(config).replace(/</g, "\\u003c");
@@ -122,6 +125,15 @@ ${options.headExtra ?? ""}</head>
   <div id="pr-resizer-right" class="pr-resizer" role="separator" aria-orientation="vertical" title="Drag to resize" hidden></div>
   <div id="pr-message" role="status" hidden></div>
 </div>
+<div hidden>
+  <!-- The comments panel. main.ts puts it into the sidebar of the setting
+       pdfLive.comments.location. -->
+  <div id="pr-comments-actions" class="pr-panel-actions">
+    <button id="pr-comments-to-right" class="pr-icon-button" title="Move to Right Sidebar">${ICONS.moveRight}</button>
+    <button id="pr-comments-to-left" class="pr-icon-button" title="Move to Left Sidebar">${ICONS.moveLeft}</button>
+  </div>
+  <div id="pr-comments" role="listbox" aria-label="Comments"></div>
+</div>
 <script nonce="${options.nonce}" type="module" src="${asset("main.js")}"></script>
 </body>
 </html>`;
@@ -136,6 +148,9 @@ const svg = (path: string) => `<svg viewBox="0 0 16 16" aria-hidden="true"><path
 const ICONS = {
   sidebarLeft: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1"/><path d="M6 2.5v11M2.8 5h1.8M2.8 7h1.8M2.8 9h1.8"/></svg>`,
   sidebarRight: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1"/><path d="M10 2.5v11M11.4 5h1.8M11.4 7h1.8M11.4 9h1.8"/></svg>`,
+  // A window with a sidebar, and an arrow towards it.
+  moveRight: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1"/><path d="M10 2.5v11M3.5 8h4M6 6l2 2-2 2"/></svg>`,
+  moveLeft: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1"/><path d="M6 2.5v11M12.5 8h-4M10 6l-2 2 2 2"/></svg>`,
   chevronUp: svg("M3.5 10 8 5.5l4.5 4.5"),
   chevronDown: svg("M3.5 6 8 10.5 12.5 6"),
   minus: svg("M3 8h10"),

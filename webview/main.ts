@@ -1,8 +1,9 @@
 // "./pdfjs" must be the first import: it sets globalThis.pdfjsLib, which
 // pdf_viewer.mjs reads when it is evaluated.
-import { getDocument, PasswordResponses, PDFWorker, type PDFDocumentLoadingTask, type PDFDocumentProxy } from "./pdfjs";
+import { getDocument, PasswordResponses, PDFWorker, type PDFDocumentLoadingTask, type PDFDocumentProxy, type PageViewport } from "./pdfjs";
 import { FindState } from "pdfjs-dist/web/pdf_viewer.mjs";
 import { DocView, type ViewLocation, type ViewTarget } from "./docView";
+import { CommentsView, loadComments, type PdfComment } from "./comments";
 import { NavigationHistory } from "./history";
 import { OutlineView, resolveOutlinePositions, type OutlineNode, type PdfOutlineItem } from "./outline";
 import { Sidebar, sidebarElements, type Side, type SidebarPanel, type SidebarState } from "./sidebar";
@@ -16,6 +17,7 @@ interface Config {
   wasmUrl: string;
   imageResourcesPath: string;
   defaultZoom: string;
+  commentsLocation: Side;
 }
 
 /** Stored with vscode.setState(). VS Code returns it when it re-creates the webview. */
@@ -36,6 +38,8 @@ type HostMessage =
   | { type: "fileDeleted" }
   | { type: "error"; message: string }
   | { type: "toggleSidebar" }
+  | { type: "toggleComments" }
+  | { type: "commentsLocation"; side: Side }
   | { type: "navigate"; direction: "back" | "forward" }
   | { type: "showFragment"; fragment: string }
   | { type: "print" }
@@ -74,6 +78,10 @@ const ui = {
   outlineActions: byId<HTMLDivElement>("pr-outline-actions"),
   collapseAll: byId<HTMLButtonElement>("pr-collapse-all"),
   expandAll: byId<HTMLButtonElement>("pr-expand-all"),
+  comments: byId<HTMLDivElement>("pr-comments"),
+  commentsActions: byId<HTMLDivElement>("pr-comments-actions"),
+  commentsToRight: byId<HTMLButtonElement>("pr-comments-to-right"),
+  commentsToLeft: byId<HTMLButtonElement>("pr-comments-to-left"),
   viewerArea: byId<HTMLDivElement>("pr-viewer-area"),
   message: byId<HTMLDivElement>("pr-message"),
 };
@@ -267,6 +275,8 @@ async function openDocument(message: Extract<HostMessage, { type: "load" }>): Pr
   staging.view = view;
   attachViewListeners(view);
   const positions = resolveOutlinePositions(pdfDocument, outline);
+  // A document that a reload replaces can fail to give its annotations.
+  const comments = loadComments(pdfDocument).catch((): PdfComment[] => []);
 
   if (isReload) {
     // Render the new document behind the old one. Swap when the pages in view
@@ -280,17 +290,28 @@ async function openDocument(message: Extract<HostMessage, { type: "load" }>): Pr
     // before it have a different size than page 1.
     view.restore(currentTarget());
     await withTimeout(view.whenVisiblePagesRendered(), 2000);
-    const resolved = await withTimeout(positions, 500);
+    const [resolved, loadedComments] = await Promise.all([withTimeout(positions, 500), withTimeout(comments, 500)]);
     if (generation !== loadGeneration) {
       return;
     }
-    swapIn(view, outline, resolved ?? null);
+    swapIn(view, outline, resolved ?? null, loadedComments ?? null);
     if (!resolved) {
       void positions.then((p) => outlineView.setPositions(outline, p)).then(() => updateCurrentOutlineItem());
     }
+    if (!loadedComments) {
+      void comments.then((c) => showComments(view, c));
+    }
   } else {
-    swapIn(view, outline, null);
+    swapIn(view, outline, null, null);
     void positions.then((p) => outlineView.setPositions(outline, p)).then(() => updateCurrentOutlineItem());
+    void comments.then((c) => {
+      showComments(view, c);
+      // The first load can have hidden the sidebar because it had nothing to show yet.
+      if (view === active) {
+        sidebarOf(commentsPanel).revealIfContent();
+        fitSidebarWidths();
+      }
+    });
     // On the first load, pages after page 1 get their real size later. Wait
     // also for the jump to a link fragment, so that `currentTarget()` is the
     // location of its target.
@@ -317,8 +338,13 @@ function cancelStaging(): void {
   staging = null;
 }
 
-/** Shows `view` in place of the active view and updates toolbar and TOC. */
-function swapIn(view: DocView, outline: PdfOutlineItem[] | null, positions: Awaited<ReturnType<typeof resolveOutlinePositions>> | null): void {
+/** Shows `view` in place of the active view and updates toolbar, TOC and comments. */
+function swapIn(
+  view: DocView,
+  outline: PdfOutlineItem[] | null,
+  positions: Awaited<ReturnType<typeof resolveOutlinePositions>> | null,
+  comments: PdfComment[] | null,
+): void {
   const old = active;
   const hadFocus = old !== null && old.container.contains(document.activeElement);
   if (old) {
@@ -342,6 +368,9 @@ function swapIn(view: DocView, outline: PdfOutlineItem[] | null, positions: Awai
   outlineView.setOutline(outline, positions);
   if (sidebarOf(contentsPanel).isPanelShown(contentsPanel)) {
     ui.outline.scrollTop = scrollTop;
+  }
+  if (comments) {
+    showComments(view, comments);
   }
   if (!old) {
     // No TOC: a sidebar that the user never showed or hid gives its space to the pages.
@@ -405,6 +434,11 @@ function attachViewListeners(view: DocView): void {
     );
   }
   view.container.addEventListener("wheel", (event) => onWheelZoom(view, event), { passive: false });
+  view.container.addEventListener("click", (event) => {
+    if (view === active) {
+      selectCommentOnPage(event.target);
+    }
+  });
 }
 
 /**
@@ -450,8 +484,9 @@ function findFromFragment(query: string | string[] | null): void {
 }
 
 /**
- * Parameter "pagemode" of a fragment. The sidebar shows only the TOC, so the
- * values "thumbs", "attachments" and "layers" have no effect.
+ * Parameter "pagemode" of a fragment. The viewer has no thumbnails,
+ * attachments or layers, so the values "thumbs", "attachments" and "layers"
+ * have no effect. "none" hides the sidebar of the TOC.
  */
 function setPageMode(mode: string): void {
   if (mode === "bookmarks" || mode === "outline") {
@@ -498,6 +533,137 @@ ui.outline.addEventListener(
   { passive: true },
 );
 
+// ------------------------------------------------------------------ comments
+
+/**
+ * Space above a comment after a jump to it, and at its sides if the view
+ * scrolls sideways to show it. In PDF units (1/72 inch).
+ */
+const COMMENT_MARGIN = 36;
+
+const commentsView = new CommentsView(ui.comments, { navigate: (comment) => navigateToComment(comment) });
+
+/** Shows the comments of `view`, if it is still the document on screen. */
+function showComments(view: DocView, comments: PdfComment[]): void {
+  if (view !== active) {
+    return;
+  }
+  commentsView.setComments(comments);
+  // The panel is available only while the document has comments.
+  sidebarOf(commentsPanel).refresh();
+}
+
+/** The parts of a pdf.js PDFPageView that the comments use. */
+interface CommentPageView {
+  div: HTMLElement;
+  viewport: PageViewport;
+}
+
+/** A rectangle on a page, in CSS pixels from the top left corner of the page as it is shown. */
+interface PageBox {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/** `rect` (PDF coordinates) as it is shown on the page, also on a rotated page. */
+function pageBox(viewport: PageViewport, rect: readonly number[]): PageBox {
+  const [x1, y1] = viewport.convertToViewportPoint(rect[0], rect[1]) as number[];
+  const [x2, y2] = viewport.convertToViewportPoint(rect[2], rect[3]) as number[];
+  return { left: Math.min(x1, x2), top: Math.min(y1, y2), right: Math.max(x1, x2), bottom: Math.max(y1, y2) };
+}
+
+function navigateToComment(comment: PdfComment): void {
+  const view = active;
+  const pageView = view?.viewer.getPageView(comment.pageIndex) as CommentPageView | undefined;
+  if (!view || !pageView) {
+    return;
+  }
+  userNavigated();
+  const { viewport } = pageView;
+  const box = pageBox(viewport, comment.rect);
+  // One PDF unit is viewport.scale CSS pixels.
+  const margin = COMMENT_MARGIN * viewport.scale;
+  // The point above and to the left of the comment as it is shown, so that
+  // the jump is right on a rotated page too.
+  const [x, y] = viewport.convertToPdfPoint(box.left - margin, box.top - margin) as number[];
+  const scrollLeft = view.container.scrollLeft;
+  // Through the link service, so that Back returns to the old position.
+  void view.linkService.goToDestination([comment.pageIndex, { name: "XYZ" }, x, y, null]).then(() => {
+    if (view === active) {
+      // pdf.js has also scrolled horizontally. Before the next frame, so the view does not jump sideways.
+      view.container.scrollLeft = horizontalScrollForComment(view.container, pageView, box, margin, scrollLeft);
+      flashComment(pageView, box);
+    }
+  });
+}
+
+/**
+ * The horizontal scroll position after a jump to a comment. It stays as it
+ * was if the comment is in view there. Otherwise the view scrolls as little as
+ * shows the page, if the page fits in the width of the view, or else the
+ * comment.
+ */
+function horizontalScrollForComment(
+  container: HTMLElement,
+  pageView: CommentPageView,
+  box: PageBox,
+  margin: number,
+  scrollLeft: number,
+): number {
+  const width = container.clientWidth;
+  const pageRect = pageView.div.getBoundingClientRect();
+  // In the coordinates of the scrolled content.
+  const pageLeft = pageRect.left - container.getBoundingClientRect().left - container.clientLeft + container.scrollLeft;
+  const contentLeft = pageLeft + pageView.div.clientLeft;
+  const inView = (start: number, end: number) => start >= scrollLeft - 1 && end <= scrollLeft + width + 1;
+  /** The scroll position nearest to `scrollLeft` that shows start to end, with `space` at the sides. */
+  const reveal = (start: number, end: number, space: number) =>
+    end - start + 2 * space > width || start < scrollLeft ? start - space : end + space - width;
+
+  if (inView(contentLeft + box.left, contentLeft + box.right)) {
+    return scrollLeft;
+  }
+  if (pageRect.width <= width) {
+    return reveal(pageLeft, pageLeft + pageRect.width, 0);
+  }
+  return reveal(contentLeft + box.left, contentLeft + box.right, margin);
+}
+
+/** Marks the annotation at `box` on its page for a moment. */
+function flashComment(pageView: CommentPageView, box: PageBox): void {
+  const { width, height } = pageView.viewport;
+  const flash = document.createElement("div");
+  flash.className = "pr-comment-flash";
+  // In percent of the page: the mark stays on the annotation when the zoom changes.
+  flash.style.left = `${(100 * box.left) / width}%`;
+  flash.style.top = `${(100 * box.top) / height}%`;
+  flash.style.width = `${(100 * (box.right - box.left)) / width}%`;
+  flash.style.height = `${(100 * (box.bottom - box.top)) / height}%`;
+  pageView.div.querySelector(".pr-comment-flash")?.remove();
+  pageView.div.append(flash);
+  flash.addEventListener("animationend", () => flash.remove());
+}
+
+/** A click on an annotation on the page selects its comment in the sidebar. */
+function selectCommentOnPage(target: EventTarget | null): void {
+  const element = target instanceof Element ? target.closest("[data-annotation-id]") : null;
+  if (!element) {
+    return;
+  }
+  // A popup names the annotations that it belongs to in aria-controls.
+  const controls = element.getAttribute("aria-controls")?.split(",") ?? [];
+  const ids = [element.getAttribute("data-annotation-id") ?? "", ...controls].map((id) => id.replace(/^(pdfjs_internal_id_|popup_)/, ""));
+  commentsView.selectAnnotation(ids, sidebarOf(commentsPanel).isPanelShown(commentsPanel));
+}
+
+function toggleComments(): void {
+  if (!sidebarOf(commentsPanel).togglePanel(commentsPanel)) {
+    showMessage(active ? "This document has no comments." : "The document is not loaded yet.", "info", undefined, 3000);
+  }
+}
+
 // ------------------------------------------------------------------ sidebars
 
 const contentsPanel: SidebarPanel = {
@@ -512,14 +678,33 @@ const contentsPanel: SidebarPanel = {
   },
 };
 
+const commentsPanel: SidebarPanel = {
+  id: "comments",
+  title: "Comments",
+  name: "Comments",
+  element: ui.comments,
+  actions: ui.commentsActions,
+  isEmpty: () => commentsView.count === 0,
+  available: () => commentsView.count > 0,
+  badge: () => String(commentsView.count),
+  shown: () => commentsView.restoreScroll(),
+};
+
 const sidebars: Record<Side, Sidebar> = {
   left: createSidebar("left"),
   right: createSidebar("right"),
 };
 sidebars.left.add(contentsPanel);
+sidebars[config.commentsLocation === "right" ? "right" : "left"].add(commentsPanel);
+updateCommentsButtons();
 // The window can be smaller than when the widths were saved.
-for (const sidebar of Object.values(sidebars)) {
-  sidebar.setWidth(sidebar.width);
+fitSidebarWidths();
+
+/** Applies the width limits again, for example after a sidebar came on screen. */
+function fitSidebarWidths(): void {
+  for (const sidebar of Object.values(sidebars)) {
+    sidebar.setWidth(sidebar.width);
+  }
 }
 
 function createSidebar(side: Side): Sidebar {
@@ -535,6 +720,40 @@ function createSidebar(side: Side): Sidebar {
 function sidebarOf(panel: SidebarPanel): Sidebar {
   return sidebars.left.has(panel) ? sidebars.left : sidebars.right;
 }
+
+/** Moves the comments into the sidebar on `side`: the setting pdfLive.comments.location changed. */
+function placeComments(side: Side): void {
+  const from = sidebarOf(commentsPanel);
+  const to = sidebars[side];
+  if (from === to) {
+    return;
+  }
+  const wasShown = from.isPanelShown(commentsPanel);
+  const targetWasShown = to.isShown;
+  from.remove(commentsPanel);
+  to.add(commentsPanel);
+  // As on the first load: a sidebar that the user has not shown or hidden hides if it has nothing to show.
+  from.hideIfEmpty();
+  if (wasShown) {
+    // After "Move to Right Sidebar", the comments are still on screen.
+    to.showPanel(commentsPanel);
+  } else if (!targetWasShown && to.isShown) {
+    // Comments that were not on screen do not take space from the pages now.
+    to.setVisible(false);
+  }
+  updateCommentsButtons();
+  fitSidebarWidths();
+}
+
+function updateCommentsButtons(): void {
+  const side = sidebarOf(commentsPanel).side;
+  ui.commentsToRight.hidden = side === "right";
+  ui.commentsToLeft.hidden = side === "left";
+}
+
+// The extension changes the setting, and then sends "commentsLocation" to every viewer.
+ui.commentsToRight.addEventListener("click", () => vscode.postMessage({ type: "moveComments", side: "right" }));
+ui.commentsToLeft.addEventListener("click", () => vscode.postMessage({ type: "moveComments", side: "left" }));
 
 // Zoom presets such as "page-width" depend on the size of the view.
 let resizeFrame = 0;
@@ -891,10 +1110,18 @@ let messageTimer: ReturnType<typeof setTimeout> | undefined;
  * Shows a message over the pages. A click on it hides it. `action` adds a
  * button: a click on the button runs it and hides the message. Such a
  * message stays at a click on its text, so that the button does not get
- * lost.
+ * lost. `hideAfterMs`: the message hides itself after this time.
  */
-function showMessage(text: string, kind: "info" | "warning" | "error", action?: { label: string; run: () => void }): void {
+function showMessage(
+  text: string,
+  kind: "info" | "warning" | "error",
+  action?: { label: string; run: () => void },
+  hideAfterMs?: number,
+): void {
   clearTimeout(messageTimer);
+  if (hideAfterMs !== undefined) {
+    messageTimer = setTimeout(hideMessage, hideAfterMs);
+  }
   ui.message.replaceChildren(text);
   if (action) {
     const button = document.createElement("button");
@@ -973,6 +1200,12 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
       break;
     case "toggleSidebar":
       sidebarOf(contentsPanel).togglePanel(contentsPanel);
+      break;
+    case "toggleComments":
+      toggleComments();
+      break;
+    case "commentsLocation":
+      placeComments(message.side === "right" ? "right" : "left");
       break;
     case "navigate":
       if (message.direction === "back") {

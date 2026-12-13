@@ -1,8 +1,9 @@
 /**
  * The sidebars on the left and on the right of the pages. A sidebar holds
- * panels, for example the table of contents. With one panel, the header shows
- * the title of the panel. With two or more, it shows a tab for each panel. A
- * sidebar without panels takes no space, and its toolbar button is hidden.
+ * panels, for example the table of contents. With one available panel, the
+ * header shows the title of the panel. With two or more, it shows a tab for
+ * each panel. A sidebar without available panels takes no space, and its
+ * toolbar button is hidden.
  */
 
 export type Side = "left" | "right";
@@ -17,10 +18,18 @@ export interface SidebarPanel {
   readonly name: string;
   /** The content. The sidebar shows it below its header. */
   readonly element: HTMLElement;
-  /** Buttons for the header. The header shows them while the panel is the active one. */
+  /** Buttons for the header. The header shows them while the panel is on screen. */
   readonly actions?: HTMLElement;
   /** The panel has nothing to show for the document. */
   isEmpty(): boolean;
+  /**
+   * The panel has a tab. A panel that is not available is not shown, for
+   * example the comments of a document without comments. Default: always.
+   * After a change, call Sidebar.refresh().
+   */
+  available?(): boolean;
+  /** Text of a badge after the title, for example the number of comments. After a change, call Sidebar.refresh(). */
+  badge?(): string | null;
   /**
    * The panel came on screen. While a panel is hidden (display: none), the
    * scrollTop of its elements is 0. Chromium 151 restores the position when
@@ -34,7 +43,7 @@ export interface SidebarState {
   /** Set only when the user has shown or hidden the sidebar. */
   visible?: boolean;
   width?: number;
-  /** ID of the active panel. */
+  /** ID of the panel that the user chose last. */
   active?: string;
 }
 
@@ -52,7 +61,7 @@ export interface SidebarElements {
   resizer: HTMLElement;
   /** Toolbar button that shows and hides the sidebar. */
   toggle: HTMLButtonElement;
-  /** The toolbar button with its separator. Hidden while the sidebar has no panels. */
+  /** The toolbar button with its separator. Hidden while the sidebar has no available panels. */
   toggleGroup: HTMLElement;
 }
 
@@ -83,13 +92,18 @@ interface Entry {
 
 export class Sidebar {
   private readonly entries: Entry[] = [];
+  /** The panel that the user chose last. While it is not available, the sidebar shows the first available panel. */
   private active: Entry | null = null;
   private visible: boolean;
   /** The visibility that the user chose. undefined while the user has not shown or hidden the sidebar. */
   private userVisible: boolean | undefined;
+  /** hideIfEmpty() has hidden the sidebar. */
+  private autoHidden = false;
   private currentWidth: number;
   /** ID of the panel that was active when the state was saved. */
   private readonly savedActive: string | undefined;
+  /** The entry whose panel was told last that it came on screen. null while the sidebar is hidden. */
+  private onScreen: Entry | null = null;
 
   constructor(
     readonly side: Side,
@@ -111,9 +125,9 @@ export class Sidebar {
     return this.currentWidth;
   }
 
-  /** The sidebar is on screen: it has a panel, and the user has not hidden it. */
+  /** The sidebar is on screen: it has an available panel, and the user has not hidden it. */
   get isShown(): boolean {
-    return this.visible && this.entries.length > 0;
+    return this.visible && this.availableEntries().length > 0;
   }
 
   /** The width that the sidebar takes from the pages. */
@@ -125,9 +139,9 @@ export class Sidebar {
     return this.entries.some((entry) => entry.panel === panel);
   }
 
-  /** The panel is on screen: the sidebar is shown, and the panel is its active one. */
+  /** The panel is on screen: the sidebar is shown, and the panel is the one that it shows. */
   isPanelShown(panel: SidebarPanel): boolean {
-    return this.isShown && this.active?.panel === panel;
+    return this.isShown && this.currentEntry()?.panel === panel;
   }
 
   /**
@@ -145,42 +159,64 @@ export class Sidebar {
     if (!this.active || panel.id === this.savedActive) {
       this.active = entry;
     }
+    this.refresh();
+  }
+
+  /** Removes a panel, for example to add it to the other sidebar. */
+  remove(panel: SidebarPanel): void {
+    const index = this.entries.findIndex((entry) => entry.panel === panel);
+    if (index < 0) {
+      return;
+    }
+    const [entry] = this.entries.splice(index, 1);
+    entry.container.remove();
+    panel.actions?.remove();
+    if (this.active === entry) {
+      this.active = this.entries[0] ?? null;
+    }
+    this.refresh();
+  }
+
+  /** Shows the changes of the panels: which panels are available, and their badges. */
+  refresh(): void {
     this.renderHeader();
     this.update();
   }
 
   /** `persist`: the user chose it, and the saved state records it. */
   setVisible(visible: boolean, persist = true): void {
-    const wasShown = this.isShown;
     this.visible = visible;
+    this.autoHidden = false;
     if (persist) {
       this.userVisible = visible;
     }
     this.update();
-    if (this.isShown && !wasShown) {
-      this.active?.panel.shown?.();
-    }
     if (persist) {
       this.callbacks.changed();
     }
   }
 
-  /** Shows the sidebar with `panel` as the active panel. */
-  showPanel(panel: SidebarPanel): void {
-    const entry = this.entries.find((e) => e.panel === panel);
-    if (entry) {
-      this.activate(entry);
-      this.setVisible(true);
+  /** Shows the sidebar with `panel` in it. Returns false if the panel is not available. */
+  showPanel(panel: SidebarPanel): boolean {
+    const entry = this.availableEntries().find((e) => e.panel === panel);
+    if (!entry) {
+      return false;
     }
+    this.active = entry;
+    this.setVisible(true);
+    return true;
   }
 
-  /** Hides the sidebar if `panel` is on screen. Else shows the sidebar with `panel` as the active panel. */
-  togglePanel(panel: SidebarPanel): void {
+  /**
+   * Hides the sidebar if `panel` is on screen. Else shows the sidebar with
+   * `panel` in it. Returns false if the panel is not available.
+   */
+  togglePanel(panel: SidebarPanel): boolean {
     if (this.isPanelShown(panel)) {
       this.setVisible(false);
-    } else {
-      this.showPanel(panel);
+      return true;
     }
+    return this.showPanel(panel);
   }
 
   /**
@@ -189,8 +225,28 @@ export class Sidebar {
    * state does not change.
    */
   hideIfEmpty(): void {
-    if (this.userVisible === undefined && this.entries.length > 0 && this.entries.every((e) => e.panel.isEmpty())) {
-      this.setVisible(false, false);
+    const available = this.availableEntries();
+    if (this.userVisible === undefined && available.length > 0 && available.every((e) => e.panel.isEmpty())) {
+      this.visible = false;
+      this.autoHidden = true;
+      this.update();
+    }
+  }
+
+  /**
+   * Shows the sidebar again if hideIfEmpty() has hidden it and a panel has
+   * content now: content that comes after the first load, for example the
+   * comments. The sidebar shows that panel, not an empty one.
+   */
+  revealIfContent(): void {
+    const withContent = this.availableEntries().find((e) => !e.panel.isEmpty());
+    if (this.autoHidden && withContent) {
+      if (this.currentEntry()?.panel.isEmpty()) {
+        this.active = withContent;
+      }
+      this.visible = true;
+      this.autoHidden = false;
+      this.update();
     }
   }
 
@@ -205,6 +261,16 @@ export class Sidebar {
     this.applyWidth();
   }
 
+  private availableEntries(): Entry[] {
+    return this.entries.filter((entry) => entry.panel.available?.() ?? true);
+  }
+
+  /** The entry that the sidebar shows: the active one, or the first available one if the active one is not available. */
+  private currentEntry(): Entry | null {
+    const available = this.availableEntries();
+    return this.active && available.includes(this.active) ? this.active : (available[0] ?? null);
+  }
+
   /** The CSS variable gives the space for the sidebar: 0 while it is hidden. */
   private applyWidth(): void {
     document.documentElement.style.setProperty(`--pr-${this.side}-width`, `${this.occupiedWidth}px`);
@@ -216,51 +282,62 @@ export class Sidebar {
     }
     this.active = entry;
     this.update();
-    if (this.isShown) {
-      entry.panel.shown?.();
-    }
     this.callbacks.changed();
   }
 
-  /** Shows the active panel and hides the others, and shows or hides the sidebar. */
+  /**
+   * Shows the current panel and hides the others, shows or hides the sidebar,
+   * and tells a panel that came on screen.
+   */
   private update(): void {
-    const shown = this.isShown;
+    const available = this.availableEntries();
+    const shown = this.visible && available.length > 0;
+    const current = this.currentEntry();
     this.ui.sidebar.hidden = !shown;
     this.ui.resizer.hidden = !shown;
-    this.ui.toggleGroup.hidden = this.entries.length === 0;
+    this.ui.toggleGroup.hidden = available.length === 0;
     this.ui.toggle.setAttribute("aria-pressed", String(shown));
     for (const entry of this.entries) {
-      const isActive = entry === this.active;
-      entry.container.hidden = !isActive;
+      const isCurrent = entry === current;
+      entry.container.hidden = !isCurrent;
       if (entry.panel.actions) {
-        entry.panel.actions.hidden = !isActive;
+        entry.panel.actions.hidden = !isCurrent;
       }
       if (entry.tab) {
-        entry.tab.setAttribute("aria-selected", String(isActive));
-        // Roving tabindex: only the active tab is in the tab order.
-        entry.tab.tabIndex = isActive ? 0 : -1;
+        entry.tab.setAttribute("aria-selected", String(isCurrent));
+        // Roving tabindex: only the selected tab is in the tab order.
+        entry.tab.tabIndex = isCurrent ? 0 : -1;
       }
     }
     this.applyWidth();
+    const onScreen = shown ? current : null;
+    if (onScreen !== this.onScreen) {
+      this.onScreen = onScreen;
+      onScreen?.panel.shown?.();
+    }
   }
 
-  /** The header: the title of the only panel, or a tab for each panel. Then the buttons of the panels. */
+  /** The header: the title of the only available panel, or a tab for each. Then the buttons of the panels. */
   private renderHeader(): void {
-    const only = this.entries.length === 1 ? this.entries[0].panel : null;
+    const focused = this.entries.find((entry) => entry.tab !== null && entry.tab === document.activeElement);
+    const available = this.availableEntries();
+    const only = available.length === 1 ? available[0].panel : null;
     let title: HTMLElement;
-    if (only) {
-      title = document.createElement("span");
-      title.className = "pr-sidebar-title";
-      title.textContent = only.title;
-    } else {
+    if (available.length > 1) {
       title = document.createElement("div");
       title.className = "pr-sidebar-tabs";
       title.setAttribute("role", "tablist");
+    } else {
+      title = document.createElement("span");
+      title.className = "pr-sidebar-title";
+      if (only) {
+        title.append(only.title, ...badge(only));
+      }
     }
     const actions = document.createElement("div");
     actions.className = "pr-sidebar-actions";
     for (const entry of this.entries) {
-      entry.tab = only ? null : this.createTab(entry);
+      entry.tab = available.length > 1 && available.includes(entry) ? this.createTab(entry) : null;
       if (entry.tab) {
         title.append(entry.tab);
         entry.container.setAttribute("role", "tabpanel");
@@ -274,6 +351,8 @@ export class Sidebar {
       }
     }
     this.ui.header.replaceChildren(title, actions);
+    // The tab had the keyboard focus: its new element gets it.
+    focused?.tab?.focus();
 
     const sideName = this.side === "left" ? "Left" : "Right";
     this.ui.sidebar.setAttribute("aria-label", only ? only.name : `${sideName} sidebar`);
@@ -287,7 +366,7 @@ export class Sidebar {
     tab.id = `pr-tab-${entry.panel.id}`;
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-controls", entry.container.id);
-    tab.textContent = entry.panel.title;
+    tab.append(entry.panel.title, ...badge(entry.panel));
     tab.title = entry.panel.name;
     tab.addEventListener("click", () => this.activate(entry));
     return tab;
@@ -295,11 +374,12 @@ export class Sidebar {
 
   /** Left, Right, Home and End move between the tabs and activate them (the WAI-ARIA pattern for tabs). */
   private onHeaderKeyDown(event: KeyboardEvent): void {
-    const index = this.entries.findIndex((entry) => entry.tab !== null && entry.tab === event.target);
+    const tabs = this.entries.filter((entry) => entry.tab !== null);
+    const index = tabs.findIndex((entry) => entry.tab === event.target);
     if (index < 0) {
       return;
     }
-    const count = this.entries.length;
+    const count = tabs.length;
     let next: number;
     switch (event.key) {
       case "ArrowLeft":
@@ -318,7 +398,7 @@ export class Sidebar {
         return;
     }
     event.preventDefault();
-    const entry = this.entries[next];
+    const entry = tabs[next];
     this.activate(entry);
     entry.tab!.focus();
   }
@@ -350,4 +430,16 @@ export class Sidebar {
       this.callbacks.changed();
     });
   }
+}
+
+/** The badge of a panel as an element, or nothing. */
+function badge(panel: SidebarPanel): HTMLElement[] {
+  const text = panel.badge?.();
+  if (!text) {
+    return [];
+  }
+  const element = document.createElement("span");
+  element.className = "pr-badge";
+  element.textContent = text;
+  return [element];
 }
