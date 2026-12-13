@@ -30,8 +30,8 @@ npm test             # CHROME_PATH=/path/to/chrome selects the browser
   the `vscode` module.
 - `test/webview.test.mjs` loads the webview page in Chrome, from a different
   origin than its resources as in VS Code, and checks the reload behaviour,
-  the link fragments and the print page. The print test needs the PDF viewer
-  of Chrome: use Chrome, not `chrome-headless-shell`.
+  the link fragments, the print page and the sidebars. The print test needs
+  the PDF viewer of Chrome: use Chrome, not `chrome-headless-shell`.
   Without `CHROME_PATH` the test uses a Chrome from `~/.cache/puppeteer` or
   `/usr/bin/google-chrome`.
 
@@ -57,8 +57,9 @@ pdflatex example.tex && pdflatex example.tex
 | `src/pdfDocument.ts` | File watcher and change delay |
 | `src/pdfPreview.ts` | One editor panel: reads the file, sends it to the webview |
 | `src/webviewHtml.ts` | Webview HTML and Content Security Policy |
-| `webview/main.ts` | Loading, view swap on reload, toolbar, find, sidebar |
+| `webview/main.ts` | Loading, view swap on reload, toolbar, find, the panels of the sidebars |
 | `webview/docView.ts` | One pdf.js viewer for one loaded document |
+| `webview/sidebar.ts` | Sidebar on the left or right: panels, tabs, show and hide, width |
 | `webview/outline.ts` | TOC tree |
 | `webview/history.ts` | Positions for Back and Forward |
 | `src/printServer.ts` | Local web server for the print page |

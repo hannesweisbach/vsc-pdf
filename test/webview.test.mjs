@@ -134,6 +134,24 @@ async function buildHtml(resourceOrigin) {
   });
 }
 
+/**
+ * The webview page with webview/sidebar.ts in place of main.js. The tests of
+ * the sidebars make their own panels, in the HTML and CSS of the webview.
+ */
+async function buildSidebarHtml(html) {
+  const result = await esbuild.build({
+    entryPoints: [join(root, "webview", "sidebar.ts")],
+    bundle: true,
+    format: "iife",
+    globalName: "PdfLiveSidebar",
+    platform: "browser",
+    write: false,
+  });
+  const main = /<script nonce="testnonce" type="module" src="[^"]*\/main\.js"><\/script>/;
+  assert.match(html, main);
+  return html.replace(main, () => `<script nonce="testnonce">${result.outputFiles[0].text}</script>`);
+}
+
 test("webview", async (t) => {
   assert.ok(existsSync(join(webviewDir, "main.js")), "run `npm run build` first");
   assert.ok(existsSync(join(fixtures, "doc-a.pdf")), "run ./test/make-fixtures.sh first");
@@ -153,10 +171,11 @@ test("webview", async (t) => {
   });
   const resourceOrigin = `http://127.0.0.1:${resources.address().port}`;
   const html = await buildHtml(resourceOrigin);
+  const sidebarHtml = await buildSidebarHtml(html);
   // "localhost" and "127.0.0.1" are different origins.
   const pages = await listen((req, res) => {
     res.writeHead(200, { "Content-Type": "text/html" });
-    res.end(html);
+    res.end(req.url === "/sidebar" ? sidebarHtml : html);
   });
   const pageUrl = `http://localhost:${pages.address().port}/`;
 
@@ -221,7 +240,7 @@ test("webview", async (t) => {
         scale: document.getElementById("pr-scale").value,
         expanded,
         tocScrollTop: document.getElementById("pr-outline").scrollTop,
-        sidebarHidden: document.body.classList.contains("pr-sidebar-hidden"),
+        sidebarHidden: document.getElementById("pr-sidebar-left").hidden,
         current: document.querySelector(".pr-toc-row.pr-current .pr-toc-label")?.textContent ?? null,
       };
     });
@@ -306,6 +325,20 @@ test("webview", async (t) => {
     const roots = await page.$$eval("#pr-outline > .pr-toc-item > .pr-toc-row .pr-toc-label", (e) => e.map((x) => x.textContent));
     assert.deepEqual(roots, ["Chapter 1", "Chapter 2", "Chapter 3", "Chapter 4", "Chapter 5", "Chapter 6"]);
     assert.deepEqual(s.expanded, [], "bookmarksopen=false: chapters start collapsed");
+    const sidebars = await page.evaluate(() => ({
+      title: document.querySelector("#pr-sidebar-left .pr-sidebar-title")?.textContent,
+      tabs: document.querySelectorAll('[role="tab"]').length,
+      toggle: document.getElementById("pr-sidebar-left-toggle").title,
+      rightHidden: document.getElementById("pr-sidebar-right").hidden,
+      rightToggleHidden: document.getElementById("pr-sidebar-right-controls").hidden,
+    }));
+    assert.deepEqual(sidebars, {
+      title: "Contents",
+      tabs: 0,
+      toggle: "Toggle Table of Contents",
+      rightHidden: true,
+      rightToggleHidden: true,
+    });
   });
 
   let before;
@@ -413,6 +446,10 @@ test("webview", async (t) => {
     const after = await snapshot();
     assert.equal(after.tocScrollTop, reference.tocScrollTop);
     assert.deepEqual(after.expanded, reference.expanded);
+    // While the sidebar is hidden (display: none), the scrollTop of the TOC is 0.
+    await page.click("#pr-sidebar-left-toggle");
+    await page.click("#pr-sidebar-left-toggle");
+    assert.equal((await snapshot()).tocScrollTop, reference.tocScrollTop, "after the sidebar was hidden and shown");
     await page.click("#pr-collapse-all");
     for (const title of ["Chapter 2", "Chapter 3", "Section 3.2"]) {
       await clickTwisty(title);
@@ -485,12 +522,30 @@ test("webview", async (t) => {
   });
 
   await t.test("sidebar state survives a reload", async () => {
-    await page.click("#pr-sidebar-toggle");
+    await page.click("#pr-sidebar-left-toggle");
     await load(pdfA, true);
     await settle();
     assert.equal((await snapshot()).sidebarHidden, true);
-    await page.click("#pr-sidebar-toggle");
+    await page.click("#pr-sidebar-left-toggle");
     assert.equal((await snapshot()).sidebarHidden, false);
+  });
+
+  await t.test("the saved sidebar of version 0.2.0 becomes the left sidebar", async () => {
+    await page.evaluate(() => {
+      const { sidebars, ...rest } = window.__state;
+      sessionStorage.setItem("__state", JSON.stringify({ ...rest, sidebarVisible: false, sidebarWidth: 300 }));
+    });
+    await page.reload();
+    await load(pdfA, false);
+    await settle();
+    assert.equal((await snapshot()).sidebarHidden, true);
+    await page.click("#pr-sidebar-left-toggle");
+    const width = () => page.evaluate(() => document.getElementById("pr-sidebar-left").getBoundingClientRect().width);
+    assert.equal(await width(), 300);
+    await page.dblclick("#pr-resizer-left");
+    assert.equal(await width(), 280);
+    await settle();
+    assert.deepEqual(await page.evaluate(() => window.__state.sidebars.left), { visible: true, width: 280, active: "contents" });
   });
 
   await t.test("state is restored when the webview is re-created", async () => {
@@ -1084,6 +1139,241 @@ test("webview", async (t) => {
       document.hasFocus(),
     ]);
     assert.equal(answer[0], answer[1], "the answer is document.hasFocus()");
+  });
+
+  // The Sidebar class, in the HTML and CSS of the webview, with panels of the test.
+  const sidebarPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  sidebarPage.on("console", (msg) => {
+    if (msg.type() === "error" || /Content Security Policy/i.test(msg.text())) {
+      problems.push(`sidebar page: console.${msg.type()}: ${msg.text()}`);
+    }
+  });
+  sidebarPage.on("pageerror", (error) => problems.push(`sidebar page: pageerror: ${error.message}`));
+
+  /**
+   * Opens the sidebar page and makes both sidebars. `panels`: the IDs of the
+   * panels on each side. Panel "a" has the title "A" and the name "Panel A".
+   * `states`: the saved state of each side. `empty`: panels without content.
+   */
+  async function openSidebars({ panels, states = {}, empty = [] }) {
+    await sidebarPage.goto(`${pageUrl}sidebar`);
+    await sidebarPage.evaluate(
+      ({ panels, states, empty }) => {
+        const { Sidebar, sidebarElements } = window.PdfLiveSidebar;
+        // The TOC that the HTML puts into the left sidebar.
+        document.getElementById("pr-outline").remove();
+        document.getElementById("pr-outline-actions").remove();
+        window.__shown = [];
+        const sidebars = {};
+        for (const side of ["left", "right"]) {
+          const other = side === "left" ? "right" : "left";
+          sidebars[side] = new Sidebar(side, sidebarElements(side), states[side], {
+            changed: () => {},
+            otherWidth: () => sidebars[other].occupiedWidth,
+          });
+        }
+        window.__panels = {};
+        for (const [side, ids] of Object.entries(panels)) {
+          for (const id of ids) {
+            const element = document.createElement("div");
+            element.style.cssText = "flex: 1 1 auto; overflow: auto";
+            element.innerHTML = `<div style="height: 3000px">${id}</div>`;
+            const actions = document.createElement("div");
+            actions.className = "pr-panel-actions";
+            actions.innerHTML = `<button class="pr-icon-button">${id}</button>`;
+            const panel = {
+              id,
+              title: id.toUpperCase(),
+              name: `Panel ${id.toUpperCase()}`,
+              element,
+              actions,
+              isEmpty: () => empty.includes(id),
+              shown: () => window.__shown.push(id),
+            };
+            window.__panels[id] = panel;
+            sidebars[side].add(panel);
+          }
+        }
+        window.__sidebars = sidebars;
+      },
+      { panels, states, empty },
+    );
+  }
+
+  /** What the sidebar page shows. A tab with "*" is the selected tab. */
+  const sidebarSnapshot = () =>
+    sidebarPage.evaluate(() => {
+      const visible = (elements) => [...elements].filter((e) => e.checkVisibility());
+      const side = (name) => {
+        const sidebar = document.getElementById(`pr-sidebar-${name}`);
+        const toggle = document.getElementById(`pr-sidebar-${name}-toggle`);
+        return {
+          visible: sidebar.checkVisibility(),
+          width: sidebar.checkVisibility() ? sidebar.getBoundingClientRect().width : 0,
+          toggle: toggle.checkVisibility() ? { title: toggle.title, pressed: toggle.getAttribute("aria-pressed") } : null,
+          title: sidebar.querySelector(".pr-sidebar-title")?.textContent ?? null,
+          tabs: [...sidebar.querySelectorAll('[role="tab"]')].map(
+            (tab) => tab.textContent + (tab.getAttribute("aria-selected") === "true" ? "*" : ""),
+          ),
+          panels: visible(sidebar.querySelectorAll(".pr-panel")).map((panel) => panel.id),
+          actions: visible(sidebar.querySelectorAll(".pr-panel-actions")).map((actions) => actions.textContent),
+        };
+      };
+      const area = document.getElementById("pr-viewer-area").getBoundingClientRect();
+      const focused = document.activeElement;
+      return {
+        left: side("left"),
+        right: side("right"),
+        area: { left: area.left, right: area.right },
+        shown: window.__shown,
+        focusedTab: focused?.getAttribute("role") === "tab" ? focused.textContent : null,
+      };
+    });
+  const sidebarState = (side) => sidebarPage.evaluate((side) => window.__sidebars[side].getState(), side);
+  /** Drags the resizer of `side` to the x coordinate `x`. */
+  async function dragResizer(side, x) {
+    const box = await sidebarPage.locator(`#pr-resizer-${side}`).boundingBox();
+    const y = box.y + box.height / 2;
+    await sidebarPage.mouse.move(box.x + box.width / 2, y);
+    await sidebarPage.mouse.down();
+    await sidebarPage.mouse.move(x, y, { steps: 5 });
+    await sidebarPage.mouse.up();
+  }
+
+  await t.test("sidebar: one panel shows its title, without tabs", async () => {
+    await openSidebars({ panels: { left: ["a"] } });
+    const s = await sidebarSnapshot();
+    assert.deepEqual(s.left, {
+      visible: true,
+      width: 280,
+      toggle: { title: "Toggle Panel A", pressed: "true" },
+      title: "A",
+      tabs: [],
+      panels: ["pr-panel-a"],
+      actions: ["a"],
+    });
+    assert.deepEqual(s.right, { visible: false, width: 0, toggle: null, title: null, tabs: [], panels: [], actions: [] });
+    assert.deepEqual(s.area, { left: 280, right: 1280 });
+  });
+
+  await t.test("sidebar: two panels on the right get a tab each", async () => {
+    await openSidebars({ panels: { right: ["a", "b"] } });
+    let s = await sidebarSnapshot();
+    assert.deepEqual(s.right, {
+      visible: true,
+      width: 280,
+      toggle: { title: "Toggle Right Sidebar", pressed: "true" },
+      title: null,
+      tabs: ["A*", "B"],
+      panels: ["pr-panel-a"],
+      actions: ["a"],
+    });
+    assert.equal(s.left.visible, false);
+    assert.equal(s.left.toggle, null, "no panel on the left: no toolbar button");
+    assert.deepEqual(s.area, { left: 0, right: 1000 });
+    const aria = await sidebarPage.evaluate(() => {
+      const tab = document.getElementById("pr-tab-a");
+      const panel = document.getElementById(tab.getAttribute("aria-controls"));
+      return {
+        role: panel.getAttribute("role"),
+        labelledBy: panel.getAttribute("aria-labelledby"),
+        tabIndex: [...document.querySelectorAll('[role="tab"]')].map((t) => t.tabIndex),
+      };
+    });
+    assert.deepEqual(aria, { role: "tabpanel", labelledBy: "pr-tab-a", tabIndex: [0, -1] });
+
+    await sidebarPage.click("#pr-tab-b");
+    s = await sidebarSnapshot();
+    assert.deepEqual(s.right.tabs, ["A", "B*"]);
+    assert.deepEqual(s.right.panels, ["pr-panel-b"]);
+    assert.deepEqual(s.right.actions, ["b"]);
+    assert.deepEqual(s.shown, ["b"]);
+    assert.equal((await sidebarState("right")).active, "b");
+
+    for (const [key, tab] of [
+      ["ArrowRight", "A"],
+      ["ArrowLeft", "B"],
+      ["Home", "A"],
+      ["End", "B"],
+    ]) {
+      await sidebarPage.keyboard.press(key);
+      s = await sidebarSnapshot();
+      assert.ok(s.right.tabs.includes(`${tab}*`), `${key}: tab ${tab} is selected`);
+      assert.equal(s.focusedTab, tab, `${key}: tab ${tab} has the focus`);
+    }
+  });
+
+  await t.test("sidebar: the right sidebar is resized at its left edge", async () => {
+    await openSidebars({ panels: { right: ["a"] } });
+    await dragResizer("right", 900);
+    const s = await sidebarSnapshot();
+    assert.equal(s.right.width, 380);
+    assert.deepEqual(s.area, { left: 0, right: 900 });
+    assert.equal((await sidebarState("right")).width, 380);
+    await sidebarPage.dblclick("#pr-resizer-right");
+    assert.equal((await sidebarSnapshot()).right.width, 280, "a double click gives the default width");
+  });
+
+  await t.test("sidebar: both sidebars together take at most 70 % of the window", async () => {
+    const max = Math.floor(1280 * 0.7);
+    await openSidebars({ panels: { left: ["a"], right: ["b"] } });
+    await dragResizer("left", 1200);
+    let s = await sidebarSnapshot();
+    assert.equal(s.left.width + s.right.width, max);
+    await sidebarPage.click("#pr-sidebar-right-toggle");
+    await dragResizer("left", 1200);
+    s = await sidebarSnapshot();
+    assert.equal(s.left.width, max, "the hidden sidebar takes no space");
+  });
+
+  await t.test("sidebar: the toolbar button shows and hides a sidebar, togglePanel a panel", async () => {
+    await openSidebars({ panels: { right: ["a", "b"] } });
+    await sidebarPage.click("#pr-sidebar-right-toggle");
+    let s = await sidebarSnapshot();
+    assert.equal(s.right.visible, false);
+    assert.equal(s.right.toggle.pressed, "false");
+    assert.deepEqual(s.area, { left: 0, right: 1280 });
+    assert.equal((await sidebarState("right")).visible, false);
+    await sidebarPage.click("#pr-sidebar-right-toggle");
+    s = await sidebarSnapshot();
+    assert.equal(s.right.visible, true);
+    assert.deepEqual(s.shown, ["a"], "the active panel is told that it is on screen again");
+
+    const togglePanel = (id) => sidebarPage.evaluate((id) => window.__sidebars.right.togglePanel(window.__panels[id]), id);
+    await togglePanel("b");
+    s = await sidebarSnapshot();
+    assert.deepEqual([s.right.visible, s.right.tabs], [true, ["A", "B*"]], "another panel becomes the active one");
+    await togglePanel("b");
+    assert.equal((await sidebarSnapshot()).right.visible, false, "the active panel: the sidebar hides");
+    await togglePanel("a");
+    s = await sidebarSnapshot();
+    assert.deepEqual([s.right.visible, s.right.tabs], [true, ["A*", "B"]], "the sidebar shows again, with the panel");
+    assert.deepEqual(s.shown, ["a", "b", "a"]);
+  });
+
+  await t.test("sidebar: the saved state gives visibility, width and the active panel", async () => {
+    await openSidebars({ panels: { right: ["a", "b"] }, states: { right: { visible: false, width: 333, active: "b" } } });
+    let s = await sidebarSnapshot();
+    assert.equal(s.right.visible, false);
+    assert.deepEqual(s.area, { left: 0, right: 1280 });
+    await sidebarPage.click("#pr-sidebar-right-toggle");
+    s = await sidebarSnapshot();
+    assert.equal(s.right.width, 333);
+    assert.deepEqual(s.right.tabs, ["A", "B*"]);
+    assert.deepEqual(s.shown, ["b"]);
+  });
+
+  await t.test("sidebar: a sidebar without content hides, unless the user has shown it", async () => {
+    await openSidebars({ panels: { left: ["a"] }, empty: ["a"] });
+    await sidebarPage.evaluate(() => window.__sidebars.left.hideIfEmpty());
+    const s = await sidebarSnapshot();
+    assert.equal(s.left.visible, false);
+    assert.equal(s.left.toggle.pressed, "false");
+    assert.equal((await sidebarState("left")).visible, undefined, "the saved state does not change");
+
+    await openSidebars({ panels: { left: ["a"] }, empty: ["a"], states: { left: { visible: true } } });
+    await sidebarPage.evaluate(() => window.__sidebars.left.hideIfEmpty());
+    assert.equal((await sidebarSnapshot()).left.visible, true);
   });
 
   await t.test("no errors in the console", () => {
