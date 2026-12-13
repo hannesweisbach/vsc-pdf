@@ -3,7 +3,9 @@
 
 :root {
   --pr-toolbar-height: 34px;
-  --pr-sidebar-width: 280px;
+  /* Space of the sidebars, 0 while hidden. webview/sidebar.ts sets them. */
+  --pr-left-width: 280px;
+  --pr-right-width: 0px;
   --pr-row-height: 22px;
   --pr-indent: 12px;
 }
@@ -60,6 +62,16 @@ body {
 
 .pr-spacer {
   flex: 1 1 auto;
+}
+
+.pr-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.pr-toolbar-group[hidden] {
+  display: none;
 }
 
 .pr-icon-button {
@@ -178,21 +190,32 @@ body {
   bottom: 0;
 }
 
-#pr-sidebar {
+/* -------------------------------------------------------------- sidebars */
+
+.pr-sidebar {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 0;
-  width: var(--pr-sidebar-width);
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
   background: var(--vscode-sideBar-background);
   color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
+}
+
+#pr-sidebar-left {
+  left: 0;
+  width: var(--pr-left-width);
   border-right: 1px solid var(--vscode-sideBar-border, var(--vscode-panel-border, transparent));
 }
 
-#pr-sidebar-header {
+#pr-sidebar-right {
+  right: 0;
+  width: var(--pr-right-width);
+  border-left: 1px solid var(--vscode-sideBar-border, var(--vscode-panel-border, transparent));
+}
+
+.pr-sidebar-header {
   display: flex;
   align-items: center;
   gap: 2px;
@@ -211,6 +234,65 @@ body {
   text-overflow: ellipsis;
 }
 
+/* Tabs like those of the VS Code panel (Problems, Output, Terminal). */
+.pr-sidebar-tabs {
+  flex: 1 1 auto;
+  display: flex;
+  align-self: stretch;
+  min-width: 0;
+  margin-left: -6px;
+  overflow: hidden;
+}
+
+.pr-sidebar-tab {
+  flex: none;
+  padding: 0 6px;
+  border: none;
+  border-bottom: 1px solid transparent;
+  background: transparent;
+  font: inherit;
+  text-transform: inherit;
+  font-weight: 400;
+  color: var(--vscode-panelTitle-inactiveForeground, var(--vscode-descriptionForeground));
+  cursor: pointer;
+}
+
+.pr-sidebar-tab:hover,
+.pr-sidebar-tab[aria-selected="true"] {
+  color: var(--vscode-panelTitle-activeForeground, var(--vscode-foreground));
+}
+
+.pr-sidebar-tab[aria-selected="true"] {
+  border-bottom-color: var(--vscode-panelTitle-activeBorder, var(--vscode-focusBorder));
+}
+
+.pr-sidebar-tab:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.pr-sidebar-actions,
+.pr-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* The content of a panel fills the sidebar below the header. */
+.pr-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pr-sidebar[hidden],
+.pr-resizer[hidden],
+.pr-panel[hidden],
+.pr-panel-actions[hidden] {
+  display: none;
+}
+
 #pr-outline {
   flex: 1 1 auto;
   overflow: auto;
@@ -218,19 +300,26 @@ body {
   padding-bottom: 8px;
 }
 
-#pr-resizer {
+.pr-resizer {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: calc(var(--pr-sidebar-width) - 2px);
   width: 4px;
   cursor: ew-resize;
   z-index: 10;
   transition: background-color 0.1s ease-out 0.3s;
 }
 
-#pr-resizer:hover,
-#pr-resizer.pr-dragging {
+#pr-resizer-left {
+  left: calc(var(--pr-left-width) - 2px);
+}
+
+#pr-resizer-right {
+  right: calc(var(--pr-right-width) - 2px);
+}
+
+.pr-resizer:hover,
+.pr-resizer.pr-dragging {
   background: var(--vscode-sash-hoverBorder, var(--vscode-focusBorder));
 }
 
@@ -238,17 +327,8 @@ body {
   position: absolute;
   top: 0;
   bottom: 0;
-  right: 0;
-  left: var(--pr-sidebar-width);
-}
-
-body.pr-sidebar-hidden #pr-sidebar,
-body.pr-sidebar-hidden #pr-resizer {
-  display: none;
-}
-
-body.pr-sidebar-hidden #pr-viewer-area {
-  left: 0;
+  left: var(--pr-left-width);
+  right: var(--pr-right-width);
 }
 
 body.pr-resizing,
@@ -278,7 +358,7 @@ body.pr-resizing * {
 #pr-message {
   position: absolute;
   top: 8px;
-  right: 16px;
+  right: calc(var(--pr-right-width) + 16px);
   max-width: min(520px, 70%);
   z-index: 20;
   padding: 6px 10px;
@@ -435,6 +515,6 @@ body.pr-resizing * {
   pointer-events: none;
 }
 
-#pr-sidebar:hover .pr-toc-children::before {
+.pr-sidebar:hover .pr-toc-children::before {
   border-left-color: var(--vscode-tree-indentGuidesStroke, rgb(128 128 128 / 0.45));
 }

@@ -55,8 +55,10 @@ export function buildWebviewHtml(options: WebviewHtmlOptions): string {
 ${options.headExtra ?? ""}</head>
 <body>
 <div id="pr-toolbar" role="toolbar">
-  <button id="pr-sidebar-toggle" class="pr-icon-button" title="Toggle Table of Contents" aria-pressed="true">${ICONS.sidebar}</button>
-  <span class="pr-separator"></span>
+  <span id="pr-sidebar-left-controls" class="pr-toolbar-group">
+    <button id="pr-sidebar-left-toggle" class="pr-icon-button" title="Toggle Table of Contents" aria-pressed="true">${ICONS.sidebarLeft}</button>
+    <span class="pr-separator"></span>
+  </span>
   <button id="pr-back" class="pr-icon-button" title="Back (Alt+Left)">${ICONS.arrowLeft}</button>
   <button id="pr-forward" class="pr-icon-button" title="Forward (Alt+Right)">${ICONS.arrowRight}</button>
   <span class="pr-separator"></span>
@@ -91,18 +93,33 @@ ${options.headExtra ?? ""}</head>
     <button id="pr-find-prev" class="pr-icon-button" title="Previous Match (Shift+Enter)">${ICONS.arrowUp}</button>
     <button id="pr-find-next" class="pr-icon-button" title="Next Match (Enter)">${ICONS.arrowDown}</button>
   </div>
+  <span id="pr-sidebar-right-controls" class="pr-toolbar-group" hidden>
+    <span class="pr-separator"></span>
+    <button id="pr-sidebar-right-toggle" class="pr-icon-button" title="Toggle Right Sidebar" aria-pressed="false">${ICONS.sidebarRight}</button>
+  </span>
 </div>
 <div id="pr-main">
-  <aside id="pr-sidebar" aria-label="Table of contents">
-    <div id="pr-sidebar-header">
+  <!-- The TOC is in the left sidebar, as webview/main.ts places it, so that the
+       page looks the same before main.js runs. main.ts moves the panels into
+       their sidebars and builds the headers again. -->
+  <aside id="pr-sidebar-left" class="pr-sidebar" aria-label="Table of Contents">
+    <div class="pr-sidebar-header">
       <span class="pr-sidebar-title">Contents</span>
-      <button id="pr-collapse-all" class="pr-icon-button" title="Collapse All">${ICONS.collapseAll}</button>
-      <button id="pr-expand-all" class="pr-icon-button" title="Expand All">${ICONS.expandAll}</button>
+      <div class="pr-sidebar-actions">
+        <div id="pr-outline-actions" class="pr-panel-actions">
+          <button id="pr-collapse-all" class="pr-icon-button" title="Collapse All">${ICONS.collapseAll}</button>
+          <button id="pr-expand-all" class="pr-icon-button" title="Expand All">${ICONS.expandAll}</button>
+        </div>
+      </div>
     </div>
     <div id="pr-outline" role="tree" aria-label="Table of contents"></div>
   </aside>
-  <div id="pr-resizer" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
+  <div id="pr-resizer-left" class="pr-resizer" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
   <div id="pr-viewer-area"></div>
+  <aside id="pr-sidebar-right" class="pr-sidebar" hidden>
+    <div class="pr-sidebar-header"></div>
+  </aside>
+  <div id="pr-resizer-right" class="pr-resizer" role="separator" aria-orientation="vertical" title="Drag to resize" hidden></div>
   <div id="pr-message" role="status" hidden></div>
 </div>
 <script nonce="${options.nonce}" type="module" src="${asset("main.js")}"></script>
@@ -117,7 +134,8 @@ function escapeHtml(text: string): string {
 const svg = (path: string) => `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="${path}"/></svg>`;
 
 const ICONS = {
-  sidebar: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1"/><path d="M6 2.5v11M2.8 5h1.8M2.8 7h1.8M2.8 9h1.8"/></svg>`,
+  sidebarLeft: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1"/><path d="M6 2.5v11M2.8 5h1.8M2.8 7h1.8M2.8 9h1.8"/></svg>`,
+  sidebarRight: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1"/><path d="M10 2.5v11M11.4 5h1.8M11.4 7h1.8M11.4 9h1.8"/></svg>`,
   chevronUp: svg("M3.5 10 8 5.5l4.5 4.5"),
   chevronDown: svg("M3.5 6 8 10.5 12.5 6"),
   minus: svg("M3 8h10"),

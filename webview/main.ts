@@ -5,6 +5,7 @@ import { FindState } from "pdfjs-dist/web/pdf_viewer.mjs";
 import { DocView, type ViewLocation, type ViewTarget } from "./docView";
 import { NavigationHistory } from "./history";
 import { OutlineView, resolveOutlinePositions, type OutlineNode, type PdfOutlineItem } from "./outline";
+import { Sidebar, sidebarElements, type Side, type SidebarPanel, type SidebarState } from "./sidebar";
 
 // ------------------------------------------------------------------ setup
 
@@ -21,10 +22,12 @@ interface Config {
 interface SavedState {
   location?: ViewLocation | null;
   scale?: string;
-  sidebarVisible?: boolean;
-  sidebarWidth?: number;
+  sidebars?: Partial<Record<Side, SidebarState>>;
   toc?: Record<string, boolean>;
   tocScrollTop?: number;
+  /** Up to version 0.2.0: the state of the only sidebar, on the left. */
+  sidebarVisible?: boolean;
+  sidebarWidth?: number;
 }
 
 type HostMessage =
@@ -48,12 +51,10 @@ const vscode = acquireVsCodeApi();
 const config = JSON.parse(document.getElementById("pr-config")!.textContent!) as Config;
 const saved = (vscode.getState() ?? {}) as SavedState;
 
-const DEFAULT_SIDEBAR_WIDTH = 280;
 const PRESET_SCALES = new Set(["auto", "page-width", "page-fit"]);
 
 const byId = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const ui = {
-  sidebarToggle: byId<HTMLButtonElement>("pr-sidebar-toggle"),
   back: byId<HTMLButtonElement>("pr-back"),
   forward: byId<HTMLButtonElement>("pr-forward"),
   prev: byId<HTMLButtonElement>("pr-prev"),
@@ -70,9 +71,9 @@ const ui = {
   findPrev: byId<HTMLButtonElement>("pr-find-prev"),
   findNext: byId<HTMLButtonElement>("pr-find-next"),
   outline: byId<HTMLDivElement>("pr-outline"),
+  outlineActions: byId<HTMLDivElement>("pr-outline-actions"),
   collapseAll: byId<HTMLButtonElement>("pr-collapse-all"),
   expandAll: byId<HTMLButtonElement>("pr-expand-all"),
-  resizer: byId<HTMLDivElement>("pr-resizer"),
   viewerArea: byId<HTMLDivElement>("pr-viewer-area"),
   message: byId<HTMLDivElement>("pr-message"),
 };
@@ -119,8 +120,6 @@ let pinnedTarget: ViewTarget | null =
 /** A link fragment that arrived before a document was shown. See showFragment(). */
 let pendingFragment: string | null = null;
 
-let sidebarVisible = saved.sidebarVisible ?? true;
-let sidebarWidth = saved.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
 let tocScrollTop = saved.tocScrollTop ?? 0;
 let documentPassword: string | undefined;
 /** The password request that waits for an answer of the extension. */
@@ -341,12 +340,14 @@ function swapIn(view: DocView, outline: PdfOutlineItem[] | null, positions: Awai
   // the sidebar is never painted in an intermediate state.
   const scrollTop = old ? ui.outline.scrollTop : tocScrollTop;
   outlineView.setOutline(outline, positions);
-  if (sidebarVisible) {
+  if (sidebarOf(contentsPanel).isPanelShown(contentsPanel)) {
     ui.outline.scrollTop = scrollTop;
   }
-  if (!old && saved.sidebarVisible === undefined && outlineView.isEmpty) {
-    // No TOC and the user never toggled the sidebar: use the space for pages.
-    setSidebarVisible(false, false);
+  if (!old) {
+    // No TOC: a sidebar that the user never showed or hid gives its space to the pages.
+    for (const sidebar of Object.values(sidebars)) {
+      sidebar.hideIfEmpty();
+    }
   }
   updateCurrentOutlineItem();
 }
@@ -454,9 +455,9 @@ function findFromFragment(query: string | string[] | null): void {
  */
 function setPageMode(mode: string): void {
   if (mode === "bookmarks" || mode === "outline") {
-    setSidebarVisible(true);
+    sidebarOf(contentsPanel).showPanel(contentsPanel);
   } else if (mode === "none") {
-    setSidebarVisible(false);
+    sidebarOf(contentsPanel).setVisible(false);
   }
 }
 
@@ -497,53 +498,43 @@ ui.outline.addEventListener(
   { passive: true },
 );
 
-// ------------------------------------------------------------------ sidebar
+// ------------------------------------------------------------------ sidebars
 
-function setSidebarVisible(visible: boolean, persist = true): void {
-  sidebarVisible = visible;
-  document.body.classList.toggle("pr-sidebar-hidden", !visible);
-  ui.sidebarToggle.setAttribute("aria-pressed", String(visible));
-  if (visible) {
-    // An element with display: none loses its scroll position.
+const contentsPanel: SidebarPanel = {
+  id: "contents",
+  title: "Contents",
+  name: "Table of Contents",
+  element: ui.outline,
+  actions: ui.outlineActions,
+  isEmpty: () => outlineView.isEmpty,
+  shown: () => {
     ui.outline.scrollTop = tocScrollTop;
-  }
-  if (persist) {
-    saved.sidebarVisible = visible;
-    persistSoon();
-  }
+  },
+};
+
+const sidebars: Record<Side, Sidebar> = {
+  left: createSidebar("left"),
+  right: createSidebar("right"),
+};
+sidebars.left.add(contentsPanel);
+// The window can be smaller than when the widths were saved.
+for (const sidebar of Object.values(sidebars)) {
+  sidebar.setWidth(sidebar.width);
 }
 
-function setSidebarWidth(width: number): void {
-  const max = Math.max(160, Math.floor(window.innerWidth * 0.7));
-  sidebarWidth = Math.min(max, Math.max(120, Math.round(width)));
-  document.documentElement.style.setProperty("--pr-sidebar-width", `${sidebarWidth}px`);
+function createSidebar(side: Side): Sidebar {
+  const other: Side = side === "left" ? "right" : "left";
+  // Up to version 0.2.0, the state had one sidebar, on the left.
+  const legacy = side === "left" ? { visible: saved.sidebarVisible, width: saved.sidebarWidth } : undefined;
+  return new Sidebar(side, sidebarElements(side), saved.sidebars?.[side] ?? legacy, {
+    changed: () => persistSoon(),
+    otherWidth: () => sidebars[other].occupiedWidth,
+  });
 }
 
-ui.sidebarToggle.addEventListener("click", () => setSidebarVisible(!sidebarVisible));
-
-ui.resizer.addEventListener("pointerdown", (event) => {
-  event.preventDefault();
-  ui.resizer.setPointerCapture(event.pointerId);
-  ui.resizer.classList.add("pr-dragging");
-  document.body.classList.add("pr-resizing");
-  const left = ui.resizer.parentElement!.getBoundingClientRect().left;
-  const onMove = (e: PointerEvent) => setSidebarWidth(e.clientX - left);
-  const onEnd = () => {
-    ui.resizer.removeEventListener("pointermove", onMove);
-    ui.resizer.removeEventListener("pointerup", onEnd);
-    ui.resizer.removeEventListener("pointercancel", onEnd);
-    ui.resizer.classList.remove("pr-dragging");
-    document.body.classList.remove("pr-resizing");
-    persistSoon();
-  };
-  ui.resizer.addEventListener("pointermove", onMove);
-  ui.resizer.addEventListener("pointerup", onEnd);
-  ui.resizer.addEventListener("pointercancel", onEnd);
-});
-ui.resizer.addEventListener("dblclick", () => {
-  setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
-  persistSoon();
-});
+function sidebarOf(panel: SidebarPanel): Sidebar {
+  return sidebars.left.has(panel) ? sidebars.left : sidebars.right;
+}
 
 // Zoom presets such as "page-width" depend on the size of the view.
 let resizeFrame = 0;
@@ -952,8 +943,7 @@ function persistSoon(): void {
     const state: SavedState = {
       location: target.location,
       scale: target.scale,
-      sidebarVisible: saved.sidebarVisible,
-      sidebarWidth,
+      sidebars: { left: sidebars.left.getState(), right: sidebars.right.getState() },
       toc: outlineView.getState(),
       tocScrollTop,
     };
@@ -982,7 +972,7 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
       showMessage(message.message, "error");
       break;
     case "toggleSidebar":
-      setSidebarVisible(!sidebarVisible);
+      sidebarOf(contentsPanel).togglePanel(contentsPanel);
       break;
     case "navigate":
       if (message.direction === "back") {
@@ -1003,8 +993,6 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
   }
 });
 
-setSidebarWidth(sidebarWidth);
-setSidebarVisible(sidebarVisible, false);
 ui.back.disabled = true;
 ui.forward.disabled = true;
 workerPromise.catch((error: unknown) => showMessage(`Cannot start the PDF renderer: ${errorText(error)}`, "error"));
