@@ -130,6 +130,7 @@ async function buildHtml(resourceOrigin) {
     nonce,
     title: "test.pdf",
     defaultZoom: "auto",
+    commentsLocation: "left",
     headExtra: mock,
   });
 }
@@ -1141,6 +1142,339 @@ test("webview", async (t) => {
     assert.equal(answer[0], answer[1], "the answer is document.hasFocus()");
   });
 
+  /** Sends a message as the extension does, and waits until the webview has handled it. */
+  const post = (message) =>
+    page.evaluate(
+      (message) =>
+        new Promise((resolve) => {
+          // After the listener of the webview, which was added first.
+          window.addEventListener("message", () => resolve(), { once: true });
+          window.postMessage(message, "*");
+        }),
+      message,
+    );
+  const pdfComments = readFileSync(join(fixtures, "comments.pdf"));
+  /** The comments in the list. Dates depend on the time zone: only whether one is shown. */
+  const commentList = () =>
+    page.$$eval("#pr-comments > .pr-comment", (elements) => {
+      const body = (root) => {
+        const text = (selector) => root.querySelector(`:scope > ${selector}`)?.textContent ?? null;
+        return {
+          author: text(".pr-comment-head > .pr-comment-author"),
+          dated: root.querySelector(":scope > .pr-comment-head > .pr-comment-date") !== null,
+          marked: text(".pr-comment-marked"),
+          text: text(".pr-comment-text"),
+          kind: text(".pr-comment-kind"),
+        };
+      };
+      return elements.map((e) => ({
+        ...body(e),
+        page: e.querySelector(":scope > .pr-comment-head > .pr-comment-page").textContent,
+        selected: e.getAttribute("aria-selected") === "true",
+        replies: [...e.querySelectorAll(":scope > .pr-comment-reply")].map((r) => {
+          const { author, text, dated } = body(r);
+          return `${author}: ${text}${dated ? "" : " (no date)"}`;
+        }),
+      }));
+    });
+  /** Where the comments are and what the sidebars show. */
+  const commentSidebars = () =>
+    page.evaluate(() => {
+      const side = (s) => {
+        const sidebar = document.getElementById(`pr-sidebar-${s}`);
+        return {
+          hidden: sidebar.hidden,
+          title: sidebar.querySelector(".pr-sidebar-title")?.textContent ?? null,
+          tabs: [...sidebar.querySelectorAll('[role="tab"]')].map((t) => t.textContent),
+          selected: sidebar.querySelector('[role="tab"][aria-selected="true"]')?.textContent ?? null,
+          controls: !document.getElementById(`pr-sidebar-${s}-controls`).hidden,
+        };
+      };
+      return {
+        left: side("left"),
+        right: side("right"),
+        comments: document.getElementById("pr-comments").closest(".pr-sidebar")?.id ?? null,
+        commentsShown: document.getElementById("pr-comments").checkVisibility(),
+        moveButton: ["left", "right"].find((s) => !document.getElementById(`pr-comments-to-${s}`).hidden),
+      };
+    });
+  const commentsPdfList = [
+    {
+      author: "Anna",
+      dated: true,
+      marked: null,
+      text: "Cite the 2019 paper here.",
+      kind: null,
+      page: "1",
+      selected: false,
+      replies: ["Bob: Done.", "Anna: Thanks."],
+    },
+    {
+      author: "Bob",
+      dated: true,
+      marked: "This sentence is marked.",
+      text: "Rephrase this sentence.",
+      kind: null,
+      page: "1",
+      selected: false,
+      replies: [],
+    },
+    { author: "Anna", dated: true, marked: "Remove these words.", text: null, kind: "Strikeout", page: "2", selected: false, replies: [] },
+    { author: "Carl", dated: false, marked: null, text: "A note without a date.", kind: null, page: "2", selected: false, replies: [] },
+  ];
+
+  await t.test("comments: a document with comments shows them in the sidebar", async () => {
+    await page.evaluate(() => sessionStorage.removeItem("__state"));
+    await page.reload();
+    assert.equal((await load(pdfComments, false)).type, "loaded");
+    await page.waitForFunction(() => document.querySelectorAll("#pr-comments > .pr-comment").length > 0);
+    // The document has no outline: the sidebar opens for the comments.
+    assert.deepEqual(await commentSidebars(), {
+      left: { hidden: false, title: null, tabs: ["Contents", "Comments4"], selected: "Comments4", controls: true },
+      right: { hidden: true, title: null, tabs: [], selected: null, controls: false },
+      comments: "pr-sidebar-left",
+      commentsShown: true,
+      moveButton: "right",
+    });
+    // The hidden note of Eve is not in the list.
+    assert.deepEqual(await commentList(), commentsPdfList);
+    await page.waitForFunction(() => window.__state?.location);
+  });
+
+  await t.test("comments: a click on a comment goes to its annotation, and Back returns", async () => {
+    const before = await savedLocation();
+    await page.locator(".pr-comment", { hasText: "Carl" }).click();
+    await page.waitForFunction(() => document.querySelector(".pr-comment-flash"));
+    // The flash is on the page of the comment.
+    assert.equal(await page.evaluate(() => document.querySelector(".pr-comment-flash").closest(".page").dataset.pageNumber), "2");
+    await settle(600);
+    const location = await savedLocation();
+    assert.equal(location.pageNumber, 2);
+    // The top of the note is at y = 676; the view shows half an inch above it.
+    assert.ok(Math.abs(location.top - (676 + 36)) <= 3, `top ${location.top}`);
+    assert.deepEqual(
+      (await commentList()).map((c) => c.selected),
+      [false, false, false, true],
+    );
+    assert.equal(await page.evaluate(() => document.activeElement.textContent.startsWith("Carl")), true);
+
+    await page.evaluate(() => window.postMessage({ type: "navigate", direction: "back" }, "*"));
+    await settle(600);
+    const back = await savedLocation();
+    assert.equal(back.pageNumber, before.pageNumber);
+    assert.ok(Math.abs(back.top - before.top) <= 1, `top ${back.top}, before ${before.top}`);
+  });
+
+  await t.test("comments: the keyboard moves in the list, and Enter goes to the comment", async () => {
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await page.evaluate(() => document.activeElement.textContent.startsWith("Anna")), true);
+    await page.keyboard.press("Home");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await settle(600);
+    assert.deepEqual(
+      (await commentList()).map((c) => c.selected),
+      [false, true, false, false],
+    );
+    assert.equal((await savedLocation()).pageNumber, 1);
+    // The focus stays in the list.
+    assert.equal(await page.evaluate(() => document.activeElement.closest("#pr-comments") !== null), true);
+  });
+
+  await t.test("comments: a click on an annotation on the page selects its comment", async () => {
+    const selected = async () => (await commentList()).map((c) => c.selected);
+    // The replies lie on the note of Anna, as in many documents. A click on
+    // the top one selects the thread.
+    const note = page.locator('[data-annotation-id="1R"]');
+    await note.scrollIntoViewIfNeeded();
+    const box = await note.boundingBox();
+    const top = await page.evaluate(
+      ({ x, y }) => document.elementFromPoint(x, y).closest("[data-annotation-id]")?.dataset.annotationId,
+      { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+    );
+    assert.equal(top, "3R");
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    assert.deepEqual(await selected(), [true, false, false, false]);
+
+    await page.locator('[data-annotation-id="4R"]').click();
+    assert.deepEqual(await selected(), [false, true, false, false]);
+  });
+
+  await t.test("comments: a jump to a comment scrolls sideways only to show it", async () => {
+    const container = ".pr-viewer-container:not(.pr-staging)";
+    /** Sets scrollLeft and scrollTop. Returns scrollLeft. */
+    const scrollTo = (left, top) =>
+      page.$eval(
+        container,
+        (c, [left, top]) => {
+          c.scrollLeft = left;
+          c.scrollTop = top;
+          return c.scrollLeft;
+        },
+        [left, top],
+      );
+    /** Where an element is, in the coordinates of the scrolled content, and whether it is in the width of the view. */
+    const where = (selector) =>
+      page.$eval(
+        container,
+        (c, selector) => {
+          const box = c.getBoundingClientRect();
+          const r = document.querySelector(selector).getBoundingClientRect();
+          const left = r.left - box.left - c.clientLeft;
+          return {
+            left: left + c.scrollLeft,
+            right: left + r.width + c.scrollLeft,
+            inView: left >= -1 && left + r.width <= c.clientWidth + 1,
+            fits: r.width <= c.clientWidth,
+            scrollLeft: c.scrollLeft,
+            maxScrollLeft: c.scrollWidth - c.clientWidth,
+          };
+        },
+        selector,
+      );
+    const jumpTo = async (text) => {
+      await page.locator(".pr-comment", { hasText: text }).click();
+      await settle(500);
+    };
+    const carl = '.page[data-page-number="2"] [data-annotation-id="14R"]';
+    const anna = '.page[data-page-number="1"] [data-annotation-id="1R"]';
+
+    // Automatic zoom: the pages with comments fit in the width of the view.
+    // The landscape page 3 is wider, so the view can scroll sideways.
+    let page1 = await where('.page[data-page-number="1"]');
+    assert.ok(page1.fits, "page 1 fits");
+    assert.ok(page1.maxScrollLeft > 100, `the view scrolls sideways: ${page1.maxScrollLeft}`);
+    await scrollTo(10, 0);
+    await jumpTo("A note without a date");
+    let note = await where(carl);
+    assert.equal(note.scrollLeft, 10, "no scrolling sideways");
+    assert.ok(note.inView);
+    // A part of the page is out of view, and the comment too: the whole page comes into view.
+    await scrollTo(page1.maxScrollLeft, 0);
+    assert.equal((await where('.page[data-page-number="1"]')).inView, false);
+    await jumpTo("Cite the 2019 paper");
+    page1 = await where('.page[data-page-number="1"]');
+    assert.ok(page1.inView, "page 1 is in view");
+    assert.ok(Math.abs(page1.scrollLeft - page1.left) <= 1, `scrolled as little as shows the page: ${page1.scrollLeft}, page at ${page1.left}`);
+    assert.ok((await where(anna)).inView);
+
+    // 200 %: the page is wider than the view.
+    await page.selectOption("#pr-scale", "2");
+    await settle();
+    await jumpTo("A note without a date");
+    note = await where(carl);
+    assert.ok(note.inView);
+    // The comment is in view at the old position: it stays.
+    const kept = await scrollTo(note.left - 200, 0);
+    await jumpTo("A note without a date");
+    note = await where(carl);
+    assert.equal(note.scrollLeft, kept, "no scrolling sideways");
+    assert.ok(note.inView);
+    // The comment is to the left of the view: scrolled until it is in view,
+    // with 36 PDF units (96 px at 200 %) of space at its left.
+    await scrollTo(note.left + 300, 0);
+    await jumpTo("A note without a date");
+    note = await where(carl);
+    assert.ok(note.inView);
+    assert.ok(Math.abs(note.scrollLeft - (note.left - 96)) <= 2, `scrollLeft ${note.scrollLeft}, note at ${note.left}`);
+
+    await page.selectOption("#pr-scale", "auto");
+    await settle();
+  });
+
+  await t.test("comments: the setting moves the comments to the other sidebar", async () => {
+    await page.click("#pr-comments-to-right");
+    assert.deepEqual(await page.evaluate(() => window.__posted.at(-1)), { type: "moveComments", side: "right" });
+    // The extension changes the setting and tells every viewer.
+    await post({ type: "commentsLocation", side: "right" });
+    // The left sidebar opened for the comments, and the document has no outline: it hides.
+    assert.deepEqual(await commentSidebars(), {
+      left: { hidden: true, title: "Contents", tabs: [], selected: null, controls: true },
+      right: { hidden: false, title: "Comments4", tabs: [], selected: null, controls: true },
+      comments: "pr-sidebar-right",
+      commentsShown: true,
+      moveButton: "left",
+    });
+    const area = () =>
+      page.evaluate(() => {
+        const box = document.getElementById("pr-viewer-area").getBoundingClientRect();
+        return { left: box.left, right: box.right };
+      });
+    assert.deepEqual(await area(), { left: 0, right: 1000 });
+    await page.click("#pr-sidebar-left-toggle");
+    assert.deepEqual(await area(), { left: 280, right: 1000 });
+    assert.equal(
+      (await commentList()).filter((c) => c.selected).length,
+      1,
+      "the selection stays",
+    );
+
+    await page.click("#pr-sidebar-right-toggle");
+    assert.equal((await commentSidebars()).right.hidden, true);
+    await post({ type: "toggleComments" });
+    assert.equal((await commentSidebars()).right.hidden, false);
+
+    await page.click("#pr-comments-to-left");
+    assert.deepEqual(await page.evaluate(() => window.__posted.at(-1)), { type: "moveComments", side: "left" });
+    await post({ type: "commentsLocation", side: "left" });
+    let s = await commentSidebars();
+    assert.deepEqual([s.left.tabs, s.left.selected, s.right.hidden, s.right.controls], [["Contents", "Comments4"], "Comments4", true, false]);
+
+    // Comments that are not on screen do not open the other sidebar, for
+    // example in another viewer.
+    await page.click("#pr-tab-contents");
+    await post({ type: "commentsLocation", side: "right" });
+    s = await commentSidebars();
+    assert.deepEqual([s.left.hidden, s.left.title, s.right.hidden, s.right.controls], [false, "Contents", true, true]);
+    await post({ type: "commentsLocation", side: "left" });
+    s = await commentSidebars();
+    assert.deepEqual([s.left.hidden, s.left.selected, s.right.controls], [false, "Contents", false]);
+  });
+
+  await t.test("comments: Toggle Comments shows and hides the comments", async () => {
+    await page.click("#pr-tab-contents");
+    await post({ type: "toggleComments" });
+    let s = await commentSidebars();
+    assert.deepEqual([s.left.hidden, s.left.selected], [false, "Comments4"], "the comments come to the front");
+    await post({ type: "toggleComments" });
+    s = await commentSidebars();
+    assert.equal(s.left.hidden, true);
+    await post({ type: "toggleComments" });
+    s = await commentSidebars();
+    assert.deepEqual([s.left.hidden, s.left.selected], [false, "Comments4"]);
+  });
+
+  await t.test("comments: a reload keeps the list and the selection", async () => {
+    await page.locator(".pr-comment", { hasText: "Strikeout" }).click();
+    await settle(600);
+    const stop = await watchFrames();
+    await load(pdfComments, true);
+    await settle(600);
+    const frames = await stop();
+    assert.equal(frames.blank, 0, "no blank frame");
+    const list = await commentList();
+    assert.deepEqual(
+      list.map((c) => c.selected),
+      [false, false, true, false],
+    );
+    assert.deepEqual(
+      list.map(({ selected, ...rest }) => rest),
+      commentsPdfList.map(({ selected, ...rest }) => rest),
+    );
+  });
+
+  await t.test("comments: a document without comments has no Comments tab", async () => {
+    await load(pdfA, true);
+    await page.waitForFunction(() => document.querySelector(".pr-toc-page")?.textContent !== "");
+    const s = await commentSidebars();
+    assert.deepEqual([s.left.hidden, s.left.title, s.left.tabs, s.commentsShown], [false, "Contents", [], false]);
+    assert.equal(await page.evaluate(() => document.querySelectorAll("#pr-comments > .pr-comment").length), 0);
+    await post({ type: "toggleComments" });
+    await page.waitForFunction(() => !document.getElementById("pr-message").hidden);
+    assert.match(await page.textContent("#pr-message"), /no comments/);
+    assert.equal((await commentSidebars()).left.hidden, false, "the sidebar stays");
+  });
+
   // The Sidebar class, in the HTML and CSS of the webview, with panels of the test.
   const sidebarPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   sidebarPage.on("console", (msg) => {
@@ -1153,17 +1487,20 @@ test("webview", async (t) => {
   /**
    * Opens the sidebar page and makes both sidebars. `panels`: the IDs of the
    * panels on each side. Panel "a" has the title "A" and the name "Panel A".
-   * `states`: the saved state of each side. `empty`: panels without content.
+   * `states`: the saved state of each side. `empty`: panels without content,
+   * `unavailable`: panels without a tab, `badges`: badge by panel. The test
+   * can change the last three in window.__panelState.
    */
-  async function openSidebars({ panels, states = {}, empty = [] }) {
+  async function openSidebars({ panels, states = {}, empty = [], unavailable = [], badges = {} }) {
     await sidebarPage.goto(`${pageUrl}sidebar`);
     await sidebarPage.evaluate(
-      ({ panels, states, empty }) => {
+      ({ panels, states, empty, unavailable, badges }) => {
         const { Sidebar, sidebarElements } = window.PdfLiveSidebar;
         // The TOC that the HTML puts into the left sidebar.
         document.getElementById("pr-outline").remove();
         document.getElementById("pr-outline-actions").remove();
         window.__shown = [];
+        window.__panelState = { empty, unavailable, badges };
         const sidebars = {};
         for (const side of ["left", "right"]) {
           const other = side === "left" ? "right" : "left";
@@ -1187,7 +1524,9 @@ test("webview", async (t) => {
               name: `Panel ${id.toUpperCase()}`,
               element,
               actions,
-              isEmpty: () => empty.includes(id),
+              isEmpty: () => window.__panelState.empty.includes(id),
+              available: () => !window.__panelState.unavailable.includes(id),
+              badge: () => window.__panelState.badges[id] ?? null,
               shown: () => window.__shown.push(id),
             };
             window.__panels[id] = panel;
@@ -1195,8 +1534,10 @@ test("webview", async (t) => {
           }
         }
         window.__sidebars = sidebars;
+        // The panels that the sidebars show at the start are not part of the tests.
+        window.__shown = [];
       },
-      { panels, states, empty },
+      { panels, states, empty, unavailable, badges },
     );
   }
 
@@ -1374,6 +1715,82 @@ test("webview", async (t) => {
     await openSidebars({ panels: { left: ["a"] }, empty: ["a"], states: { left: { visible: true } } });
     await sidebarPage.evaluate(() => window.__sidebars.left.hideIfEmpty());
     assert.equal((await sidebarSnapshot()).left.visible, true);
+  });
+
+  await t.test("sidebar: content that comes later shows the hidden sidebar with that panel", async () => {
+    await openSidebars({ panels: { left: ["a", "b"] }, empty: ["a"], unavailable: ["b"] });
+    await sidebarPage.evaluate(() => window.__sidebars.left.hideIfEmpty());
+    assert.equal((await sidebarSnapshot()).left.visible, false);
+    await sidebarPage.evaluate(() => {
+      window.__panelState.unavailable = [];
+      window.__sidebars.left.refresh();
+      window.__sidebars.left.revealIfContent();
+    });
+    const s = await sidebarSnapshot();
+    assert.equal(s.left.visible, true);
+    assert.deepEqual(s.left.tabs, ["A", "B*"], "the panel with content, not the empty one");
+    assert.deepEqual(s.shown, ["b"]);
+
+    // Not a sidebar that the user has hidden.
+    await openSidebars({ panels: { left: ["a", "b"] }, empty: ["a"], unavailable: ["b"], states: { left: { visible: false } } });
+    await sidebarPage.evaluate(() => {
+      window.__panelState.unavailable = [];
+      window.__sidebars.left.refresh();
+      window.__sidebars.left.revealIfContent();
+    });
+    assert.equal((await sidebarSnapshot()).left.visible, false);
+  });
+
+  await t.test("sidebar: a panel that is not available has no tab, and a badge follows the title", async () => {
+    await openSidebars({ panels: { right: ["a", "b"] }, unavailable: ["b"], badges: { b: "3" } });
+    let s = await sidebarSnapshot();
+    assert.deepEqual([s.right.title, s.right.tabs, s.right.panels], ["A", [], ["pr-panel-a"]]);
+    assert.equal(s.right.toggle.title, "Toggle Panel A");
+
+    await sidebarPage.evaluate(() => {
+      window.__panelState.unavailable = [];
+      window.__sidebars.right.refresh();
+    });
+    s = await sidebarSnapshot();
+    assert.deepEqual(s.right.tabs, ["A*", "B3"]);
+    assert.equal(await sidebarPage.textContent("#pr-tab-b .pr-badge"), "3");
+
+    // The active panel goes away: the sidebar shows the other one. It comes
+    // back: the sidebar shows it again.
+    await sidebarPage.click("#pr-tab-b");
+    await sidebarPage.evaluate(() => {
+      window.__panelState.unavailable = ["b"];
+      window.__sidebars.right.refresh();
+    });
+    s = await sidebarSnapshot();
+    assert.deepEqual([s.right.title, s.right.panels], ["A", ["pr-panel-a"]]);
+    await sidebarPage.evaluate(() => {
+      window.__panelState.unavailable = [];
+      window.__sidebars.right.refresh();
+    });
+    assert.deepEqual((await sidebarSnapshot()).right.tabs, ["A", "B3*"]);
+
+    // No panel available: no sidebar, no toolbar button.
+    await sidebarPage.evaluate(() => {
+      window.__panelState.unavailable = ["a", "b"];
+      window.__sidebars.right.refresh();
+    });
+    s = await sidebarSnapshot();
+    assert.deepEqual([s.right.visible, s.right.toggle, s.area.right], [false, null, 1280]);
+  });
+
+  await t.test("sidebar: a panel moves to the other sidebar", async () => {
+    await openSidebars({ panels: { left: ["a", "b"] } });
+    await sidebarPage.click("#pr-tab-b");
+    await sidebarPage.evaluate(() => {
+      window.__sidebars.left.remove(window.__panels.b);
+      window.__sidebars.right.add(window.__panels.b);
+    });
+    const s = await sidebarSnapshot();
+    assert.deepEqual([s.left.title, s.left.tabs, s.left.panels, s.left.actions], ["A", [], ["pr-panel-a"], ["a"]]);
+    assert.deepEqual([s.right.title, s.right.panels, s.right.actions], ["B", ["pr-panel-b"], ["b"]]);
+    assert.deepEqual(s.area, { left: 280, right: 1000 });
+    assert.equal((await sidebarState("left")).active, "a");
   });
 
   await t.test("no errors in the console", () => {

@@ -1,7 +1,7 @@
 {
   "name": "pdf-live",
   "displayName": "PDF Live",
-  "description": "PDF viewer based on pdf.js. Shows the table of contents in a sidebar. Reloads the PDF when the file changes and restores the page, zoom and expanded TOC entries.",
+  "description": "PDF viewer based on pdf.js. Shows the table of contents and the comments in a sidebar. Reloads the PDF when the file changes and restores the page, zoom and expanded TOC entries.",
   "version": "0.2.0",
   "publisher": "hannesweisbach",
   "license": "MIT",
@@ -54,6 +54,11 @@
         "category": "PDF Live"
       },
       {
+        "command": "pdfLive.toggleComments",
+        "title": "Toggle Comments",
+        "category": "PDF Live"
+      },
+      {
         "command": "pdfLive.navigateBack",
         "title": "Go Back",
         "category": "PDF Live",
@@ -80,6 +85,10 @@
         },
         {
           "command": "pdfLive.toggleSidebar",
+          "when": "activeCustomEditorId == pdfLive.viewer"
+        },
+        {
+          "command": "pdfLive.toggleComments",
           "when": "activeCustomEditorId == pdfLive.viewer"
         },
         {
@@ -149,6 +158,19 @@
             "100 %."
           ],
           "description": "Zoom level for a PDF that is opened for the first time. A reload keeps the current zoom."
+        },
+        "pdfLive.comments.location": {
+          "type": "string",
+          "default": "left",
+          "enum": [
+            "left",
+            "right"
+          ],
+          "enumDescriptions": [
+            "In the left sidebar, as a tab next to the table of contents.",
+            "In a sidebar of its own on the right."
+          ],
+          "description": "Where the viewer shows the comments of a PDF: notes, highlights and other markup annotations. The Move button in the header of the comments also changes this setting."
         },
         "pdfLive.reloadDelay": {
           "type": "number",

@@ -1,6 +1,6 @@
 % Example document for PDF Live. Each section shows one function of the
 % viewer: table of contents, links with Back and Forward, find, form fields,
-% print, a landscape page and the live reload.
+% comments, print, a landscape page and the live reload.
 %
 % Build it twice, so that the table of contents is complete:
 %
@@ -20,6 +20,7 @@
 \usepackage{pdflscape}
 \usepackage{fancyhdr}
 \usepackage{lipsum}
+\usepackage{zref-savepos}
 \usepackage[
   bookmarksnumbered,
   colorlinks,
@@ -52,6 +53,41 @@
   \colorbox{blue!7}{\parbox{\dimexpr\linewidth-2\fboxsep}{\small\textbf{Try it:} #1}}%
   \par\medskip}
 
+% Comments (annotations), written with pdfTeX primitives. The dates are in
+% the PDF format D:YYYYMMDDHHmmSS+HH'mm'.
+%
+% \note{author}{date}{text}: a note at the current position. The icon is
+% 20bp wide: leave space for it.
+% \reply{author}{date}{text}: a reply to the last \note or \reply.
+\newcommand\note[3]{%
+  \pdfannot width 20bp height 20bp depth 0pt
+    {/Subtype /Text /Name /Comment /T (#1) /M (#2) /Contents (#3) /C [1 0.8 0]}%
+  \xdef\lastnote{\the\pdflastannot}}
+\newcommand\reply[3]{%
+  \pdfannot width 20bp height 20bp depth 0pt
+    {/Subtype /Text /Name /Comment /IRT \lastnote\space 0 R /T (#1) /M (#2) /Contents (#3)}%
+  \xdef\lastnote{\the\pdflastannot}}
+% \markup[color]{type}{author}{date}{text}{marked text}: a Highlight,
+% Underline or StrikeOut of text on one line. The QuadPoints come from the
+% position of the text (two runs). The viewer finds the marked text by the
+% middle of each glyph, so the marked area has the height of a line (\strut).
+\newcounter{markup}
+\newsavebox\markupbox
+\newcommand\markup[6][1 0.9 0]{%
+  \leavevmode
+  \stepcounter{markup}%
+  \sbox\markupbox{\strut #6}%
+  \zsavepos{markup\themarkup}%
+  \edef\mx{\fpeval{\zposx{markup\themarkup}/65781.76}}%
+  \edef\my{\fpeval{\zposy{markup\themarkup}/65781.76}}%
+  \edef\mr{\fpeval{\mx + \wd\markupbox*72/72.27}}%
+  \edef\mt{\fpeval{\my + \ht\markupbox*72/72.27}}%
+  \edef\mb{\fpeval{\my - \dp\markupbox*72/72.27}}%
+  \pdfannot width \wd\markupbox height \ht\markupbox depth \dp\markupbox
+    {/Subtype /#2 /T (#3) /M (#4) /Contents (#5) /C [#1]
+     /QuadPoints [\mx\space\mt\space\mr\space\mt\space\mx\space\mb\space\mr\space\mb]}%
+  \usebox\markupbox}
+
 \begin{document}
 
 \hypertarget{start}{}
@@ -71,6 +107,7 @@
   \item Section~\ref{sec:links}: links, Back and Forward
   \item Section~\ref{sec:find}: find in the document
   \item Section~\ref{sec:forms}: form fields
+  \item Section~\ref{sec:comments}: comments
   \item Section~\ref{sec:print}: print
   \item Section~\ref{sec:landscape}: a landscape page
   \item Section~\ref{sec:reload}: live reload
@@ -172,6 +209,35 @@ values that you typed.}
   \noindent
   \CheckBox[name=checked,width=0.5cm,height=0.5cm,bordercolor={0.6 0.6 0.6}]{Checked:}
 \end{Form}
+
+% ---------------------------------------------------------------------------
+\newpage
+\section{Comments}\label{sec:comments}
+
+The sidebar lists the comments of the PDF: notes, highlights and other markup.
+The tab \emph{Comments} shows the number of comments. This page has a note
+with two replies, a highlight, an underline and a strikeout.
+
+\tryit{Open the tab \emph{Comments} in the sidebar and click a comment: the
+viewer goes to it and marks it. Click a comment on the page: the list selects
+it. Then click the button in the header of the comments to move them to a
+sidebar on the right.}
+
+% The icon is higher than the line: space for it above the paragraph.
+\vspace{2ex}\noindent\note{Anna}{D:20261210143000+01'00'}{Is there a source for this claim?}%
+\reply{Ben}{D:20261210151500+01'00'}{Yes, see the Find section.}%
+\reply{Anna}{D:20261211090000+01'00'}{Thanks. I will add a link.}%
+\hspace{26bp}%
+The note at the start of this paragraph has two replies. In the list, the
+replies are below the note. \lipsum[1][1-3]
+\markup{Highlight}{Ben}{D:20261210152000+01'00'}{Shorten this sentence.}{This sentence is highlighted.}
+\lipsum[2][1-4]
+
+\lipsum[3][1-3]
+\markup[0.9 0.1 0.1]{Underline}{Anna}{D:20261211091000+01'00'}{Check the spelling.}{These words are underlined.}
+\lipsum[4][1-3]
+\markup[0.9 0.1 0.1]{StrikeOut}{Ben}{D:20261211093000+01'00'}{}{These words are struck out.}
+\lipsum[5][1-2]
 
 % ---------------------------------------------------------------------------
 \newpage

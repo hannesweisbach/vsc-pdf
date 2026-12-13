@@ -16,6 +16,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand("pdfLive.reload", () => provider.activePreview?.reload()),
     vscode.commands.registerCommand("pdfLive.toggleSidebar", () => provider.activePreview?.toggleSidebar()),
+    vscode.commands.registerCommand("pdfLive.toggleComments", () => provider.activePreview?.toggleComments()),
     vscode.commands.registerCommand("pdfLive.navigateBack", () => provider.activePreview?.navigate("back")),
     vscode.commands.registerCommand("pdfLive.navigateForward", () => provider.activePreview?.navigate("forward")),
     vscode.commands.registerCommand("pdfLive.print", () => provider.activePreview?.print()),

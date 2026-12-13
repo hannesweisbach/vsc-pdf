@@ -89,6 +89,10 @@ body {
   flex: none;
 }
 
+.pr-icon-button[hidden] {
+  display: none;
+}
+
 .pr-icon-button:disabled {
   opacity: 0.4;
   cursor: default;
@@ -269,6 +273,22 @@ body {
 .pr-sidebar-tab:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
   outline-offset: -1px;
+}
+
+/* A number after a title, as the VS Code activity bar and panel show it. */
+.pr-badge {
+  display: inline-block;
+  min-width: 8px;
+  margin-left: 5px;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 16px;
+  text-align: center;
+  vertical-align: 1px;
+  color: var(--vscode-badge-foreground, #fff);
+  background: var(--vscode-badge-background, #616161);
 }
 
 .pr-sidebar-actions,
@@ -517,4 +537,127 @@ body.pr-resizing * {
 
 .pr-sidebar:hover .pr-toc-children::before {
   border-left-color: var(--vscode-tree-indentGuidesStroke, rgb(128 128 128 / 0.45));
+}
+
+/* ---------------------------------------------------------------- comments */
+
+#pr-comments {
+  flex: 1 1 auto;
+  overflow: auto;
+  outline: none;
+  padding-bottom: 8px;
+}
+
+.pr-comment {
+  padding: 4px 8px 6px 9px;
+  border: 1px solid transparent;
+  border-left: 3px solid var(--pr-comment-color, transparent);
+  cursor: pointer;
+  outline: none;
+  overflow-wrap: anywhere;
+}
+
+.pr-comment + .pr-comment {
+  margin-top: 1px;
+}
+
+.pr-comment:hover {
+  background: var(--vscode-list-hoverBackground, rgb(128 128 128 / 0.12));
+}
+
+.pr-comment[aria-selected="true"] {
+  background: var(--vscode-list-inactiveSelectionBackground, rgb(128 128 128 / 0.2));
+  color: var(--vscode-list-inactiveSelectionForeground, inherit);
+}
+
+#pr-comments:focus-within .pr-comment[aria-selected="true"] {
+  background: var(--vscode-list-activeSelectionBackground, rgb(0 120 212 / 0.3));
+  color: var(--vscode-list-activeSelectionForeground, inherit);
+}
+
+.pr-comment:focus-visible {
+  border-top-color: var(--vscode-list-focusOutline, var(--vscode-focusBorder));
+  border-right-color: var(--vscode-list-focusOutline, var(--vscode-focusBorder));
+  border-bottom-color: var(--vscode-list-focusOutline, var(--vscode-focusBorder));
+}
+
+.pr-comment-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-height: 18px;
+}
+
+.pr-comment-author {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pr-comment-date {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.9em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.pr-comment-page {
+  flex: none;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--vscode-descriptionForeground);
+}
+
+.pr-comment[aria-selected="true"] .pr-comment-date,
+.pr-comment[aria-selected="true"] .pr-comment-page {
+  color: inherit;
+  opacity: 0.8;
+}
+
+.pr-comment-text {
+  white-space: pre-line;
+}
+
+/* The text under a highlight or strikeout, as a quotation. */
+.pr-comment-marked {
+  margin: 2px 0;
+  padding-left: 6px;
+  border-left: 2px solid var(--vscode-textBlockQuote-border, rgb(128 128 128 / 0.5));
+  color: var(--vscode-descriptionForeground);
+}
+
+.pr-comment-kind {
+  font-style: italic;
+  color: var(--vscode-descriptionForeground);
+}
+
+.pr-comment-reply {
+  margin-top: 4px;
+  padding-left: 10px;
+  border-left: 1px solid var(--vscode-tree-indentGuidesStroke, rgb(128 128 128 / 0.45));
+}
+
+/* Marks the annotation on the page after a jump to a comment. */
+.pr-comment-flash {
+  position: absolute;
+  z-index: 10;
+  margin: -3px;
+  padding: 1px;
+  border: 2px solid var(--vscode-focusBorder, #0078d4);
+  border-radius: 3px;
+  pointer-events: none;
+  animation: pr-comment-flash 1.6s ease-out forwards;
+}
+
+@keyframes pr-comment-flash {
+  0%,
+  60% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
 }
