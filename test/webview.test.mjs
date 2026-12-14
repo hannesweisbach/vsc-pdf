@@ -900,9 +900,18 @@ test("webview", async (t) => {
     assert.equal(await tab.title(), "test.pdf");
     assert.equal(await tab.evaluate(() => window.__printCalls), 0, "not the print dialog of the page itself");
     assert.ok(documentFrame(tab), "the frame shows document.pdf");
+    // The PDF viewer of Chrome is an extension frame in another process. It
+    // can come after the print call, which follows the load of document.pdf.
+    const viewerFrame = () => tab.frames().find((frame) => frame.url().startsWith("chrome-extension://"));
+    for (let i = 0; i < 100 && !viewerFrame(); i++) {
+      await tab.waitForTimeout(50);
+    }
     assert.ok(
-      tab.frames().some((frame) => frame.url().startsWith("chrome-extension://")),
-      "the PDF viewer of Chrome shows the document (chrome-headless-shell has none)",
+      viewerFrame(),
+      `the PDF viewer of Chrome shows the document (chrome-headless-shell has none). Frames: ${tab
+        .frames()
+        .map((frame) => frame.url())
+        .join(", ")}`,
     );
     assert.equal(await tab.evaluate(() => document.getElementById("pr-document").contentDocument.contentType), "application/pdf");
     assert.match(await tab.textContent("#pr-status"), /click Print/);
