@@ -1,7 +1,7 @@
 {
   "name": "pdf-live",
   "displayName": "PDF Live",
-  "description": "PDF viewer based on pdf.js. Shows the table of contents and the comments in a sidebar. Reloads the PDF when the file changes and restores the page, zoom and expanded TOC entries.",
+  "description": "PDF viewer based on pdf.js: table of contents, comments, links with Back and Forward, find, forms and print. Reloads the PDF when the file changes.",
   "version": "0.2.0",
   "publisher": "hannesweisbach",
   "license": "MIT",
@@ -27,7 +27,9 @@
     "viewer",
     "latex",
     "toc",
-    "outline"
+    "outline",
+    "comments",
+    "annotations"
   ],
   "main": "./dist/extension.js",
   "contributes": {

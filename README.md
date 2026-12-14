@@ -1,21 +1,25 @@
 # PDF Live
 
-A PDF viewer for VS Code, based on [pdf.js](https://mozilla.github.io/pdf.js/).
+A PDF viewer for VS Code, based on [pdf.js](https://mozilla.github.io/pdf.js/),
+the PDF viewer of Firefox. Open a PDF file in VS Code and read it next to your
+code, your notes or its LaTeX source.
 
-- The sidebar shows the table of contents (the PDF outline) when a PDF opens.
-- The sidebar also shows the comments of the PDF: notes, highlights and other
-  markup. A click on a comment goes to it.
-- When the PDF file changes on disk, the viewer loads it again.
-- After the reload, the view shows the same page at the same scroll position
-  and zoom level.
-- After the reload, the same TOC entries are expanded, and the TOC has the same
-  scroll position.
+- **Table of contents:** the sidebar shows the outline of the PDF with page
+  numbers. The entry of the section in view is marked.
+- **Comments:** notes, highlights and other markup of the PDF are in a list.
+  A click on a comment goes to it.
+- **Navigation:** links in the PDF, Back and Forward (also with the mouse
+  buttons), page numbers, zoom (also Ctrl + mouse wheel) and find (Ctrl+F).
+- **Links to a page:** a link such as `datasheet.pdf#page=12` in a Markdown
+  file opens the PDF at that page.
+- **Forms and print:** fill in form fields, and print the document with the
+  values through your web browser (Ctrl+P).
+- **Password-protected files.**
+- **Live reload:** when the PDF changes on disk, for example after a LaTeX
+  build, the viewer shows the new version at the same page and zoom.
 
-Other functions: page numbers in the TOC, a mark on the TOC entry of the
-section in view, page navigation, Back and Forward, zoom (toolbar, Ctrl + mouse
-wheel), find (Ctrl+F, Enter, Shift+Enter), links in the PDF, links to a page of
-the PDF (`file.pdf#page=5`), password-protected files, resizable sidebars on
-the left and right, print (Ctrl+P) through the web browser.
+PDF Live also works in Restricted Mode, in a folder that VS Code does not
+trust: it runs no code from the folder, and no JavaScript in PDF files.
 
 ## Install
 
@@ -30,9 +34,6 @@ The extension is on the
 and on [Open VSX](https://open-vsx.org/extension/hannesweisbach/pdf-live)
 (for VSCodium and other editors that use Open VSX).
 
-PDF Live also works in Restricted Mode, in a folder that VS Code does not
-trust: it runs no code from the folder, and no JavaScript in PDF files.
-
 If another PDF extension is installed, VS Code can open PDF files with that
 extension. To select the viewer:
 
@@ -46,63 +47,6 @@ extension. To select the viewer:
   ```json
   "workbench.editorAssociations": { "*.pdf": "pdfLive.viewer" }
   ```
-
-## Back and Forward
-
-Before a jump to a link target in the PDF, to a TOC entry, to a typed page
-number or to the target of a link to the PDF (see
-[Links to a page](#links-to-a-page)), the viewer records the current position.
-To return to it, use one of:
-
-- the arrow buttons in the toolbar,
-- the Back and Forward buttons of the mouse,
-- Alt+Left and Alt+Right (macOS: Ctrl+- and Ctrl+Shift+-). On Linux, VS Code's
-  own keys for Go Back and Go Forward (Ctrl+Alt+- and Ctrl+Shift+-) also work.
-
-The keys apply to the PDF only while it has a position to return to. Otherwise
-they run the VS Code commands Go Back and Go Forward. The history stays when
-the PDF is reloaded.
-
-## Links to a page
-
-A link to a PDF file can select a position in the file with a fragment after
-`#`, for example in a Markdown file:
-
-```markdown
-[Timing diagram](docs/datasheet.pdf#page=12)
-[Chapter 4](build/thesis.pdf#nameddest=chapter.4)
-```
-
-When VS Code opens such a link (for example from the Markdown editor, from the
-Markdown preview or with the command `vscode.open`), the viewer shows the
-target:
-
-- If the PDF is open in the editor group, that editor shows the target. Back
-  returns to the previous position.
-- Otherwise VS Code opens the PDF at the target. The saved position of the file
-  is not used.
-
-The viewer accepts the fragments of the pdf.js viewer. To use several
-parameters, join them with `&`, for example `#page=5&zoom=150`.
-
-| Fragment | Target |
-| --- | --- |
-| `page=5` | Page 5. |
-| `zoom=150` | Zoom 150 %. The values `auto`, `page-width`, `page-fit` and `page-actual` are also possible. |
-| `zoom=150,72,700` | Zoom 150 %, with the point x = 72, y = 700 at the top left corner of the view. |
-| `zoom=Fit` or `zoom=FitB` | The full page. |
-| `zoom=FitH,700` or `zoom=FitBH,700` | The page width, with y = 700 at the top edge of the view. |
-| `zoom=FitV,72` or `zoom=FitBV,72` | The page height, with x = 72 at the left edge of the view. |
-| `zoom=FitR,72,100,300,400` | The rectangle with left = 72, bottom = 100, right = 300 and top = 400. |
-| `nameddest=chapter.4` | The named destination `chapter.4`. The LaTeX package hyperref makes destinations such as `chapter.4`, `section.2.3` and `page.7`. `\hypertarget{name}{text}` makes the destination `name`. |
-| `chapter.4` | The same as `nameddest=chapter.4`. |
-| `[4,{"name":"Fit"}]` | An explicit destination in JSON. The first value is the page index, which starts at 0. |
-| `search=word1 word2` | Finds each word and marks all matches. A space can also be written as `+` or `%20`. |
-| `search=word1 word2&phrase=true` | Finds the phrase "word1 word2". |
-| `pagemode=bookmarks` | Shows the sidebar with the TOC. `pagemode=none` hides the sidebar with the TOC. The values `thumbs`, `attachments` and `layers` have no effect, because the viewer has no thumbnails, attachments or layers. |
-
-Coordinates are in PDF units (1/72 inch), with the origin at the bottom left
-corner of the page. Without `page`, `zoom` applies to the page on screen.
 
 ## Comments
 
@@ -131,23 +75,20 @@ Otherwise, it changes the user settings.
 
 The viewer cannot add, change or delete comments.
 
-## Reload
+## Back and Forward
 
-- The viewer reloads the PDF `pdfLive.reloadDelay` ms after the last change of
-  the file.
-- If the file does not end with `%%EOF`, a tool (for example pdfLaTeX) is most
-  likely still writing it. The viewer waits until the file is complete, for at
-  most 5 s.
-- The new version replaces the old one only when its visible pages are drawn,
-  so the view does not show blank pages.
-- An expanded TOC entry stays expanded, also when text is added before it.
-- If a reload shows a shorter document (for example an intermediate result of a
-  LaTeX run), the next reload goes back to the original position. The original
-  position is discarded when you scroll, zoom or navigate.
-- While its tab is visible, the viewer also checks the file once per second. It
-  thus finds changes that the file watcher does not report, for example when
-  the system limit of inotify instances is reached.
-- A tab in the background does not reload. It reloads when it becomes visible.
+Before a jump to a link target in the PDF, to a TOC entry, to a typed page
+number or to the target of a link such as `file.pdf#page=5`, the viewer
+records the current position. To return to it, use one of:
+
+- the arrow buttons in the toolbar,
+- the Back and Forward buttons of the mouse,
+- Alt+Left and Alt+Right (macOS: Ctrl+- and Ctrl+Shift+-). On Linux, VS Code's
+  own keys for Go Back and Go Forward (Ctrl+Alt+- and Ctrl+Shift+-) also work.
+
+The keys apply to the PDF only while it has a position to return to. Otherwise
+they run the VS Code commands Go Back and Go Forward. The history stays when
+the PDF is reloaded.
 
 ## Print
 
@@ -160,10 +101,13 @@ your default web browser:
    dialog.
 3. In the print dialog, select the printer, the pages and the number of copies.
 
-- The browser prints the PDF itself, so text and lines are as sharp as in the
-  PDF.
-- The browser prints the version of the document that is on screen, with the
-  values that you typed into form fields.
+The browser prints the PDF itself, so text and lines are as sharp as in the
+PDF. It prints the version of the document that is on screen, with the values
+that you typed into form fields. For a password-protected document, the
+browser asks for the password again.
+
+If something does not work:
+
 - If the browser does not open, VS Code offers to copy the address of the
   print page. Open it in a browser.
 - If the print dialog does not open (for example in Firefox), click **Print**
@@ -173,7 +117,9 @@ your default web browser:
   Ctrl+P again, or click **Print**.
 - If the browser downloads PDF files instead of showing them, open the
   download and print it from there.
-- The browser asks for the password of a password-protected document again.
+
+Security:
+
 - The browser gets the document from a web server of the extension. The server
   accepts only connections from the same computer, and the address of each
   print page contains a random key. The server stops 10 minutes after the last
@@ -187,9 +133,9 @@ your default web browser:
 
 Ctrl+P prints only while the PDF has the keyboard focus. Elsewhere, for
 example in the side bar, the panel, the tabs or another editor, Ctrl+P opens
-Quick Open as usual. To use Ctrl+P for
-Quick Open in the PDF too, open **Keyboard Shortcuts**, search for
-`pdfLive.print` and remove the keybinding, or add this to `keybindings.json`:
+Quick Open as usual. To use Ctrl+P for Quick Open in the PDF too, open
+**Keyboard Shortcuts**, search for `pdfLive.print` and remove the keybinding,
+or add this to `keybindings.json`:
 
 ```json
 { "key": "ctrl+p", "command": "-pdfLive.print" }
@@ -205,6 +151,22 @@ without a password, for example when you open Quick Open, the message over
 the pages has the button **Enter Password**: click it to get the prompt
 again. For several password-protected files, VS Code asks for one password
 after the other.
+
+## Live reload
+
+When the PDF file changes on disk, the viewer loads it again and shows the
+same page at the same position and zoom. The expanded entries of the table of
+contents stay expanded. This is useful with LaTeX and other tools that write
+PDF files.
+
+- The viewer waits until the tool has written the whole file, so it does not
+  show a half-written document.
+- An intermediate, shorter version of the document, for example from a LaTeX
+  run, does not lose your position.
+- A PDF in a tab in the background reloads when the tab becomes visible.
+- **PDF Live: Reload Document** reloads the file by hand.
+- The setting `pdfLive.reloadDelay` sets how long the viewer waits after the
+  last change of the file.
 
 ## Settings
 
