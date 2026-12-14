@@ -150,6 +150,22 @@ Command Palette. Thus:
    page sizes are known, the view goes to the location of the target again,
    as after any first load.
 
+The parameters are those of the pdf.js viewer, joined with `&`:
+
+- `page=5`
+- `zoom=150` or `zoom=150,x,y`; also `auto`, `page-width`, `page-fit`,
+  `page-actual` and the destination types `Fit`, `FitB`, `FitH,top`,
+  `FitBH,top`, `FitV,left`, `FitBV,left` and `FitR,left,bottom,right,top`
+- `nameddest=chapter.4`, or only `chapter.4`
+- an explicit destination in JSON, for example `[4,{"name":"Fit"}]`, with the
+  page index from 0
+- `search=word1 word2`, with `phrase=true` for a phrase
+- `pagemode=bookmarks` or `pagemode=none`: shows or hides the sidebar with the
+  TOC
+
+Coordinates are in PDF units (1/72 inch), with the origin at the bottom left
+corner of the page.
+
 ## How printing works
 
 A webview cannot print. VS Code creates the frame of the webview with a sandbox
