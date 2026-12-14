@@ -67,6 +67,8 @@
   \pdfannot width 20bp height 20bp depth 0pt
     {/Subtype /Text /Name /Comment /IRT \lastnote\space 0 R /T (#1) /M (#2) /Contents (#3)}%
   \xdef\lastnote{\the\pdflastannot}}
+% \inmargin{\note...}: the icon in the left margin, next to the line.
+\newcommand\inmargin[1]{\llap{#1\hspace{26bp}}}
 % \markup[color]{type}{author}{date}{text}{marked text}: a Highlight,
 % Underline or StrikeOut of text on one line. The QuadPoints come from the
 % position of the text (two runs). The viewer finds the marked text by the
@@ -119,6 +121,7 @@
 \newpage
 \section{Table of Contents}\label{sec:toc}
 
+\noindent\inmargin{\note{Anna}{D:20261209101500+01'00'}{Should the TOC start expanded? The hyperref option is bookmarksopen.}}%
 The sidebar shows the outline of this PDF. The entry of the section in view
 is marked. Sections that have subsections can be expanded and collapsed.
 
@@ -144,6 +147,9 @@ the sidebar to change its width.}
 % ---------------------------------------------------------------------------
 \section{Links, Back and Forward}\label{sec:links}
 
+\noindent\inmargin{%
+  \note{Ben}{D:20261209113000+01'00'}{Does the footnote link go to the bottom of the page?}%
+  \reply{Anna}{D:20261209140500+01'00'}{Yes. Back returns here.}}%
 Before a jump to a link target, the viewer records the position. Back returns
 to it, Forward goes to the link target again.
 
@@ -166,8 +172,9 @@ You can also type a page number into the toolbar. Back returns from there too.
 % ---------------------------------------------------------------------------
 \section{Find}\label{sec:find}
 
-Press Ctrl+F and type a word. Enter goes to the next match, Shift+Enter to
-the previous match.
+Press Ctrl+F and type a word.
+\markup{Highlight}{Anna}{D:20261209143000+01'00'}{The same keys as in the find box of the editor.}{Enter goes to the next match},
+Shift+Enter to the previous match.
 
 \tryit{Find \emph{quokka}. The word occurs three times in this document:
 here, in the wide table and in the last section.}
@@ -216,7 +223,9 @@ values that you typed.}
 
 The sidebar lists the comments of the PDF: notes, highlights and other markup.
 The tab \emph{Comments} shows the number of comments. This page has a note
-with two replies, a highlight, an underline and a strikeout.
+with two replies, a highlight, an underline and a strikeout. Other sections
+have comments too: the number at the right of each comment in the list is its
+page.
 
 \tryit{Open the tab \emph{Comments} in the sidebar and click a comment: the
 viewer goes to it and marks it. Click a comment on the page: the list selects
@@ -342,6 +351,7 @@ scroll position, the zoom and the expanded entries of the table of contents.
         the footer changes.
 \end{enumerate}}
 
+\noindent\inmargin{\note{Ben}{D:20261210160000+01'00'}{Change the text of this note in example.tex and build again. The list of comments shows the new text.}}%
 pdfLaTeX writes the file in several steps. The viewer waits until the file is
 complete, so it does not show a half-written document. This is the last
 quokka in this document.
