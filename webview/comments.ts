@@ -211,6 +211,24 @@ const DONE_WAIT_MS = 3000;
 /** Time until it closes also without a new list. */
 const DONE_TIMEOUT_MS = 30000;
 
+/**
+ * The pointer is on a scroll bar of `element`. A click there scrolls, for
+ * example to read the page while the user writes a comment.
+ */
+function onScrollbar(element: Element, event: PointerEvent): boolean {
+  if (!(element instanceof HTMLElement) || (element.clientWidth === 0 && element.clientHeight === 0)) {
+    // An inline element has no scroll bars.
+    return false;
+  }
+  const rect = element.getBoundingClientRect();
+  const x = event.clientX - rect.left - element.clientLeft;
+  const y = event.clientY - rect.top - element.clientTop;
+  return (
+    (element.scrollHeight > element.clientHeight && x >= element.clientWidth) ||
+    (element.scrollWidth > element.clientWidth && y >= element.clientHeight)
+  );
+}
+
 /** A new comment that is not sent yet: a card with a text field at the top of the list. */
 export interface CommentDraft {
   /** Kind of the comment in words, for example "Note". */
@@ -300,6 +318,15 @@ export class CommentsView {
     private readonly callbacks: CommentsCallbacks,
   ) {
     container.addEventListener("click", (event) => this.onClick(event));
+    container.addEventListener("dblclick", (event) => this.onDoubleClick(event));
+    // The second click of a double click opens a text field: it does not select a word.
+    container.addEventListener("mousedown", (event) => {
+      if (event.detail > 1 && this.editTargetOf(event)) {
+        event.preventDefault();
+      }
+    });
+    // In the capture phase: before the click does something with the list.
+    document.addEventListener("pointerdown", (event) => this.onPointerDown(event), true);
     container.addEventListener("keydown", (event) => this.onKeyDown(event));
     container.addEventListener("focusin", (event) => {
       const comment = this.commentFromEvent(event);
@@ -489,6 +516,7 @@ export class CommentsView {
     for (const reply of comment.replies) {
       const replyElement = document.createElement("div");
       replyElement.className = "pr-comment-reply";
+      replyElement.dataset.key = keyOf(reply);
       replyElement.append(this.renderBody(reply, null, false));
       element.append(replyElement);
     }
@@ -558,14 +586,14 @@ export class CommentsView {
   private renderActions(comment: PdfComment, top: boolean): HTMLElement {
     const actions = document.createElement("span");
     actions.className = "pr-comment-actions";
-    const add = (action: keyof typeof ACTION_ICONS, title: string) => {
+    const add = (action: keyof typeof ACTION_ICONS, label: string, title = label) => {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "pr-icon-button pr-comment-action";
       button.dataset.action = action;
       button.dataset.key = keyOf(comment);
       button.title = title;
-      button.setAttribute("aria-label", title);
+      button.setAttribute("aria-label", label);
       button.tabIndex = -1;
       button.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="${ACTION_ICONS[action]}"/></svg>`;
       actions.append(button);
@@ -573,7 +601,7 @@ export class CommentsView {
     if (top) {
       add("reply", "Reply");
     }
-    add("edit", "Edit");
+    add("edit", "Edit", "Edit (Double-Click)");
     add("delete", top && comment.replies.length > 0 ? "Delete with Replies" : "Delete");
     return actions;
   }
@@ -662,13 +690,16 @@ export class CommentsView {
     return { mode, key, identity, draft, element, textarea, buttons, initial, busy: false, done: null };
   }
 
-  /** Closes a text field whose text the user has not changed. Returns false if one with changed text stays open. */
+  /**
+   * Closes a text field whose text the user has not changed, or whose edit the
+   * extension has made. Returns false if one with changed text stays open.
+   */
   private closeUnchangedEditor(): boolean {
     const editor = this.editor;
     if (!editor) {
       return true;
     }
-    if (editor.busy || editor.textarea.value !== editor.initial) {
+    if (!editor.done && (editor.busy || editor.textarea.value.trim() !== editor.initial)) {
       editor.textarea.focus();
       editor.element.scrollIntoView({ block: "nearest" });
       return false;
@@ -678,11 +709,14 @@ export class CommentsView {
   }
 
   private openEditor(mode: "edit" | "reply", comment: PdfComment): void {
+    const previous = this.editor?.done;
     if (!this.closeUnchangedEditor()) {
       return;
     }
+    // The list can still show the text from before the last edit of this comment.
+    const text = previous?.key === keyOf(comment) && previous.text !== null ? previous.text : comment.text;
     const label = mode === "reply" ? "Reply" : "Comment";
-    this.editor = this.createEditor(mode, keyOf(comment), null, mode === "edit" ? comment.text : "", label);
+    this.editor = this.createEditor(mode, keyOf(comment), null, mode === "edit" ? text : "", label);
     this.setComments(this.comments);
     const textarea = this.editor.textarea;
     textarea.focus({ preventScroll: true });
@@ -734,7 +768,10 @@ export class CommentsView {
     return comment !== null && comment !== undefined && (editor.done!.text === null || comment.text === editor.done!.text);
   }
 
-  /** The text field has something to send. A new comment whose text may stay empty always has. */
+  /**
+   * The text field has something to send: a click outside it sends it. A new
+   * comment whose text may stay empty always has.
+   */
   private hasEdit(editor: Editor): boolean {
     if (!this.editable) {
       return false;
@@ -745,14 +782,52 @@ export class CommentsView {
         return text !== "" || editor.draft!.textOptional;
       case "reply":
         return text !== "" && this.byKey.has(editor.key!);
-      case "edit": {
-        const comment = this.byKey.get(editor.key!);
-        return comment !== undefined && text !== comment.text;
-      }
+      case "edit":
+        return text !== editor.initial && this.byKey.has(editor.key!);
     }
   }
 
-  private async submit(save: boolean): Promise<void> {
+  /**
+   * A click outside the text field is a click on its first button, Save or
+   * Reply. A text field with nothing to send closes.
+   */
+  private onPointerDown(event: PointerEvent): void {
+    const editor = this.editor;
+    const target = event.target;
+    // While the file takes no comments, the text field keeps its text.
+    if (!editor || editor.busy || !this.editable || event.button !== 0 || !event.isPrimary || !(target instanceof Element)) {
+      return;
+    }
+    // The card of a new comment is its text field with a heading.
+    const inside = editor.mode === "draft" ? editor.element.closest(".pr-comment-draft") : editor.element;
+    if (inside?.contains(target) || onScrollbar(target, event)) {
+      return;
+    }
+    if (this.hasEdit(editor)) {
+      void this.submit(false, true);
+      return;
+    }
+    // After the click: the list is rendered anew when the text field closes,
+    // and the click, maybe a double click on another comment, goes to the
+    // element that the pointer went down on.
+    window.addEventListener(
+      "pointerup",
+      () =>
+        setTimeout(() => {
+          if (this.editor === editor && !editor.busy && !this.hasEdit(editor)) {
+            this.closeEditor();
+          }
+        }),
+      { once: true, capture: true },
+    );
+  }
+
+  /**
+   * Sends the text of the text field. `save`: then save the file. `away`: the
+   * user clicked outside the text field, so the list does not select the
+   * comment, and the focus stays where the user clicked.
+   */
+  private async submit(save: boolean, away = false): Promise<void> {
     const editor = this.editor;
     if (!editor || editor.busy || !this.editable) {
       return;
@@ -778,7 +853,7 @@ export class CommentsView {
         }
         request = { kind: "reply", target: commentRef(comment), text };
       } else {
-        if (text === comment.text) {
+        if (text === editor.initial) {
           this.cancelEditor();
           return;
         }
@@ -798,10 +873,12 @@ export class CommentsView {
     editor.draft?.sent?.(uid);
     // The extension sends the changed document. The text field stays until the
     // list shows the comment, so that the text does not vanish meanwhile. Then
-    // the list selects the comment.
+    // the list selects the comment, unless the user clicked elsewhere.
     const key = editor.mode === "edit" ? editor.key! : uid;
-    this.pendingSelect = key;
-    this.pendingFocus = editor.element.contains(document.activeElement);
+    if (!away) {
+      this.pendingSelect = key;
+      this.pendingFocus = editor.element.contains(document.activeElement);
+    }
     // In case the list does not show the text as it was sent: after a wait,
     // the next list closes the text field. A list from before it would show
     // the old text.
@@ -935,6 +1012,25 @@ export class CommentsView {
     if (comment && document.getSelection()?.isCollapsed !== false) {
       this.setFocused(keyOf(comment), true);
       this.activate(comment);
+    }
+  }
+
+  /** The comment or reply whose text a double click on the target of `event` changes. */
+  private editTargetOf(event: MouseEvent): PdfComment | null {
+    const target = event.target as Element | null;
+    if (!this.editable || !target?.closest || target.closest(".pr-comment-editor, .pr-comment-draft, button")) {
+      return null;
+    }
+    const reply = target.closest<HTMLElement>(".pr-comment-reply");
+    return reply ? (this.byKey.get(reply.dataset.key ?? "") ?? null) : this.commentFromEvent(event);
+  }
+
+  private onDoubleClick(event: MouseEvent): void {
+    const comment = this.editTargetOf(event);
+    const thread = comment && this.threadOf(keyOf(comment));
+    if (comment && thread) {
+      this.select(thread);
+      this.openEditor("edit", comment);
     }
   }
 

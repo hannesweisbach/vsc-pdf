@@ -78,13 +78,15 @@ Otherwise, it changes the user settings.
 
 - **Add a note:** click **Add Note** (the speech bubble in the toolbar), then
   click on the page where the note goes. Type the text, then press
-  Ctrl+Enter or click **Save**. Escape cancels.
+  Ctrl+Enter, click **Save** or click anywhere outside the text field.
+  Escape cancels.
 - **Mark text:** select text on the page. A small toolbar shows above it:
   **Highlight**, **Underline**, **Strike Out**, and **Highlight and
   Comment**, which also opens a text field for a comment.
 - **Reply, edit, delete:** select a comment in the list. Its header shows the
   buttons **Reply**, **Edit** and **Delete**. A reply has **Edit** and
   **Delete**. Delete also deletes the replies to the comment.
+- **Change the text:** double-click a comment or a reply in the list.
 
 With your first comment, PDF Live asks for your name and keeps it in the
 setting `pdfLive.comments.author`. Your name is the author of your comments.
