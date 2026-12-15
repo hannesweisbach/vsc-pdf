@@ -3,7 +3,8 @@
 import { getDocument, PasswordResponses, PDFWorker, type PDFDocumentLoadingTask, type PDFDocumentProxy, type PageViewport } from "./pdfjs";
 import { FindState } from "pdfjs-dist/web/pdf_viewer.mjs";
 import { DocView, type ViewLocation, type ViewTarget } from "./docView";
-import { CommentsView, loadComments, type PdfComment } from "./comments";
+import { selectionByPage, pdfPoint, type AnnotatePageView, type PageSelection } from "./annotate";
+import { CommentsView, loadComments, type CommentDraft, type CommentEditRequest, type MarkupSubtype, type PdfComment } from "./comments";
 import { NavigationHistory } from "./history";
 import { OutlineView, resolveOutlinePositions, type OutlineNode, type PdfOutlineItem } from "./outline";
 import { Sidebar, sidebarElements, type Side, type SidebarPanel, type SidebarState } from "./sidebar";
@@ -32,8 +33,18 @@ interface SavedState {
   sidebarWidth?: number;
 }
 
+/** What the extension tells about the comments of a document it sends. */
+interface CommentInfo {
+  /** Changes when the file under the edits changes: IDs of annotations are valid for one base. */
+  base: number;
+  /** The uid of the edit of each new annotation that is not saved, by annotation ID. */
+  uids: Record<string, string>;
+  /** Why the user cannot change the comments, or null. */
+  readOnly: string | null;
+}
+
 type HostMessage =
-  | { type: "load"; id: number; data: Uint8Array; reload: boolean }
+  | { type: "load"; id: number; data: Uint8Array; reload: boolean; comments?: CommentInfo }
   | { type: "password"; id: number; password: string | null }
   | { type: "fileDeleted" }
   | { type: "error"; message: string }
@@ -43,7 +54,9 @@ type HostMessage =
   | { type: "navigate"; direction: "back" | "forward" }
   | { type: "showFragment"; fragment: string }
   | { type: "print" }
-  | { type: "checkFocus" };
+  | { type: "checkFocus" }
+  | { type: "commentAuthor"; author: string }
+  | { type: "editResult"; requestId: number; applied: boolean; uid: string | null };
 
 declare function acquireVsCodeApi(): {
   postMessage(message: unknown): void;
@@ -68,6 +81,8 @@ const ui = {
   zoomOut: byId<HTMLButtonElement>("pr-zoom-out"),
   zoomIn: byId<HTMLButtonElement>("pr-zoom-in"),
   print: byId<HTMLButtonElement>("pr-print"),
+  addNote: byId<HTMLButtonElement>("pr-add-note"),
+  markupBar: byId<HTMLDivElement>("pr-markup-bar"),
   scale: byId<HTMLSelectElement>("pr-scale"),
   scaleCustom: byId<HTMLOptionElement>("pr-scale-custom"),
   find: byId<HTMLInputElement>("pr-find"),
@@ -275,8 +290,10 @@ async function openDocument(message: Extract<HostMessage, { type: "load" }>): Pr
   staging.view = view;
   attachViewListeners(view);
   const positions = resolveOutlinePositions(pdfDocument, outline);
+  const info = message.comments ?? NO_COMMENT_INFO;
+  commentInfos.set(view, info);
   // A document that a reload replaces can fail to give its annotations.
-  const comments = loadComments(pdfDocument).catch((): PdfComment[] => []);
+  const comments = loadComments(pdfDocument, info.uids).catch((): PdfComment[] => []);
 
   if (isReload) {
     // Render the new document behind the old one. Swap when the pages in view
@@ -355,6 +372,9 @@ function swapIn(
   active = view;
   staging = null;
   old?.destroy();
+  // The marker of a new note was on a page of the old view.
+  showNoteMarker();
+  updateEditing();
   if (hadFocus || document.activeElement === document.body || document.activeElement === null) {
     view.container.focus({ preventScroll: true });
   }
@@ -439,6 +459,27 @@ function attachViewListeners(view: DocView): void {
       selectCommentOnPage(event.target);
     }
   });
+  bus.on("pagerendered", () => {
+    if (view === active) {
+      showNoteMarker();
+    }
+  });
+  // The bar for marked text: after the selection is made, not while the mouse makes it.
+  view.container.addEventListener("pointerup", () => requestAnimationFrame(() => updateMarkupBar()));
+  view.container.addEventListener("keyup", (event) => {
+    if (event.shiftKey || event.key === "Shift") {
+      updateMarkupBar();
+    }
+  });
+  view.container.addEventListener(
+    "scroll",
+    () => {
+      if (!ui.markupBar.hidden) {
+        updateMarkupBar();
+      }
+    },
+    { passive: true },
+  );
 }
 
 /**
@@ -541,16 +582,286 @@ ui.outline.addEventListener(
  */
 const COMMENT_MARGIN = 36;
 
-const commentsView = new CommentsView(ui.comments, { navigate: (comment) => navigateToComment(comment) });
+const commentsView = new CommentsView(ui.comments, {
+  navigate: (comment) => navigateToComment(comment),
+  edit: (request, save) => sendEdit(request, save),
+  changed: () => {
+    const sidebar = sidebarOf(commentsPanel);
+    sidebar.refresh();
+    if (commentsView.hasDraft) {
+      sidebar.showPanel(commentsPanel);
+      fitSidebarWidths();
+    }
+  },
+});
 
 /** Shows the comments of `view`, if it is still the document on screen. */
 function showComments(view: DocView, comments: PdfComment[]): void {
   if (view !== active) {
     return;
   }
-  commentsView.setComments(comments);
-  // The panel is available only while the document has comments.
+  listedBase = (commentInfos.get(view) ?? NO_COMMENT_INFO).base;
+  commentsView.setComments(comments, listedBase);
+  hideReplyIcons(comments);
+  // The panel is available only while the document has comments, or a new one.
   sidebarOf(commentsPanel).refresh();
+}
+
+/**
+ * Many programs put a reply on the icon of its comment. The icons would
+ * cover the icon of the comment, so the page shows only the comment: the
+ * list shows the replies.
+ */
+const replyIconStyle = document.createElement("style");
+document.head.append(replyIconStyle);
+function hideReplyIcons(comments: PdfComment[]): void {
+  const selectors = comments.flatMap((c) =>
+    c.replies.filter((r) => r.subtype === "Text").map((r) => `.annotationLayer [data-annotation-id="${CSS.escape(r.id)}"]`),
+  );
+  replyIconStyle.textContent = selectors.length > 0 ? `${selectors.join(",\n")} { display: none; }` : "";
+}
+
+// ------------------------------------------------------------------ comment editing
+
+/** For a document without the information, for example in the tests of other functions. */
+const NO_COMMENT_INFO: CommentInfo = { base: 0, uids: {}, readOnly: "The extension did not send the comments." };
+const commentInfos = new WeakMap<DocView, CommentInfo>();
+/** The comment information of the document on screen. */
+let commentInfo: CommentInfo = NO_COMMENT_INFO;
+/**
+ * The base of the document whose comments the list shows. After a reload,
+ * the list can show the comments of the document before until the new ones
+ * are read: their IDs are for that base.
+ */
+let listedBase = NO_COMMENT_INFO.base;
+
+let editRequestCount = 0;
+const editRequests = new Map<number, (uid: string | null) => void>();
+
+function canEditComments(): boolean {
+  return active !== null && commentInfo.readOnly === null;
+}
+
+/** The document on screen changed: its comments can be changed or not. */
+function updateEditing(): void {
+  commentInfo = (active && commentInfos.get(active)) ?? NO_COMMENT_INFO;
+  const editable = canEditComments();
+  ui.addNote.disabled = !editable;
+  ui.addNote.title = editable || !active ? "Add Note" : `Add Note: ${commentInfo.readOnly}`;
+  commentsView.setEditable(editable);
+  if (!editable) {
+    setPlacingNote(false);
+    hideMarkupBar();
+  }
+}
+
+/**
+ * Sends an edit to the extension. Resolves with the uid of the edit, or null
+ * if the extension did not make it, for example because the user cancelled
+ * a question. The extension sends the changed document as a reload.
+ */
+function sendEdit(request: CommentEditRequest, save = false): Promise<string | null> {
+  if (!canEditComments()) {
+    return Promise.resolve(null);
+  }
+  const requestId = ++editRequestCount;
+  return new Promise((resolve) => {
+    editRequests.set(requestId, resolve);
+    vscode.postMessage({ type: "editComment", requestId, base: listedBase, edit: request, save });
+  });
+}
+
+function onEditResult(message: Extract<HostMessage, { type: "editResult" }>): void {
+  const resolve = editRequests.get(message.requestId);
+  editRequests.delete(message.requestId);
+  resolve?.(message.applied ? message.uid : null);
+}
+
+const PLACE_NOTE_MESSAGE = "Click on the page where the note goes. Escape cancels.";
+/** The next click on a page places a new note. */
+let placingNote = false;
+
+function setPlacingNote(on: boolean): void {
+  if (on && !canEditComments()) {
+    return;
+  }
+  placingNote = on;
+  ui.viewerArea.classList.toggle("pr-placing-note", on);
+  ui.addNote.setAttribute("aria-pressed", String(on));
+  if (on) {
+    showMessage(PLACE_NOTE_MESSAGE, "info");
+  } else if (!ui.message.hidden && ui.message.textContent === PLACE_NOTE_MESSAGE) {
+    hideMessage();
+  }
+}
+
+ui.addNote.addEventListener("click", () => setPlacingNote(!placingNote));
+
+// In the capture phase: the click places the note, and does not follow a link under it.
+ui.viewerArea.addEventListener(
+  "click",
+  (event) => {
+    const view = active;
+    if (!placingNote || !view) {
+      return;
+    }
+    const pageDiv = (event.target as Element | null)?.closest<HTMLElement>(".page");
+    if (!pageDiv || !view.container.contains(pageDiv)) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const pageIndex = Number(pageDiv.dataset.pageNumber) - 1;
+    const pageView = view.viewer.getPageView(pageIndex) as AnnotatePageView | undefined;
+    if (!pageView) {
+      return;
+    }
+    const [x, y] = pdfPoint(pageView, event.clientX, event.clientY);
+    const opened = openDraft(
+      {
+        kind: "Note",
+        pageIndex,
+        markedText: "",
+        textOptional: false,
+        request: (text) => ({ kind: "note", pageIndex, x, y, text }),
+        closed: () => removeNoteMarker(),
+      },
+      { pageIndex, x, y },
+    );
+    // If another text field stays open, the next click places the note.
+    if (opened) {
+      setPlacingNote(false);
+    }
+  },
+  true,
+);
+
+/** Where the new note goes, on the page, while its text field is open. */
+let noteMarker: { pageIndex: number; x: number; y: number; element: HTMLElement } | null = null;
+
+/** Opens the text field of a new comment. Returns false if another text field with changed text stays open. */
+function openDraft(draft: CommentDraft, marker?: { pageIndex: number; x: number; y: number }): boolean {
+  // A text field with changed text, for example of another new note, stays open with its marker.
+  if (!commentsView.openDraft(draft)) {
+    return false;
+  }
+  removeNoteMarker();
+  if (marker) {
+    const element = document.createElement("div");
+    element.className = "pr-note-marker";
+    noteMarker = { ...marker, element };
+    showNoteMarker();
+  }
+  return true;
+}
+
+/** Puts the marker of the new note on its page: again after pdf.js has drawn the page anew. */
+function showNoteMarker(): void {
+  const pageView = noteMarker && (active?.viewer.getPageView(noteMarker.pageIndex) as AnnotatePageView | undefined);
+  if (!noteMarker || !pageView) {
+    return;
+  }
+  const { viewport } = pageView;
+  const [x, y] = viewport.convertToViewportPoint(noteMarker.x, noteMarker.y) as number[];
+  // In percent of the page: the marker stays in place when the zoom changes.
+  noteMarker.element.style.left = `${(100 * x) / viewport.width}%`;
+  noteMarker.element.style.top = `${(100 * y) / viewport.height}%`;
+  if (noteMarker.element.parentElement !== pageView.div) {
+    pageView.div.append(noteMarker.element);
+  }
+}
+
+function removeNoteMarker(): void {
+  noteMarker?.element.remove();
+  noteMarker = null;
+}
+
+/** The selected text that the bar for marked text acts on. */
+let markupSelection: { view: DocView; parts: PageSelection[]; text: string } | null = null;
+
+/** Shows the bar for marked text above the selected text of the pages, or hides it. */
+function updateMarkupBar(): void {
+  const view = active;
+  const selection = document.getSelection();
+  const range = selection && !selection.isCollapsed && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+  if (!view || !canEditComments() || placingNote || !range || !view.container.contains(range.commonAncestorContainer)) {
+    hideMarkupBar();
+    return;
+  }
+  const parts = selectionByPage(range, (pageIndex) => view.viewer.getPageView(pageIndex) as AnnotatePageView | undefined);
+  if (parts.length === 0) {
+    hideMarkupBar();
+    return;
+  }
+  markupSelection = { view, parts, text: selection!.toString() };
+  const bar = ui.markupBar;
+  bar.hidden = false;
+  const area = ui.viewerArea.getBoundingClientRect();
+  const first = parts[0].clientRects[0];
+  const last = parts.at(-1)!.clientRects.at(-1)!;
+  const width = bar.offsetWidth;
+  const height = bar.offsetHeight;
+  // Above the first line, or below the last one if there is no space above.
+  const above = first.top - height - 6;
+  const top = above >= area.top + 4 ? above : Math.min(last.bottom + 6, area.bottom - height - 4);
+  const left = Math.min(Math.max(first.left, area.left + 4), area.right - width - 4);
+  bar.style.left = `${left}px`;
+  bar.style.top = `${top}px`;
+}
+
+function hideMarkupBar(): void {
+  ui.markupBar.hidden = true;
+  markupSelection = null;
+}
+
+document.addEventListener("selectionchange", () => {
+  if (!ui.markupBar.hidden && document.getSelection()?.isCollapsed !== false) {
+    hideMarkupBar();
+  }
+});
+
+// A click on the bar keeps the selection.
+ui.markupBar.addEventListener("mousedown", (event) => event.preventDefault());
+ui.markupBar.addEventListener("click", (event) => {
+  const action = (event.target as Element | null)?.closest<HTMLButtonElement>("button[data-markup]")?.dataset.markup;
+  const selection = markupSelection;
+  if (!action || !selection || selection.view !== active) {
+    return;
+  }
+  if (action === "Comment") {
+    // A highlight with a comment: the text of the comment comes first. The
+    // comment is on the first page of the selection, the other pages get a
+    // highlight without one.
+    const [part, ...more] = selection.parts;
+    const opened = openDraft({
+      kind: "Highlight",
+      pageIndex: part.pageIndex,
+      markedText: selection.text.replace(/\s+/g, " ").trim(),
+      textOptional: true,
+      request: (text) => ({ kind: "markup", subtype: "Highlight", pageIndex: part.pageIndex, quadPoints: part.quadPoints, text }),
+      sent: () => void markText("Highlight", more),
+      closed: () => undefined,
+    });
+    // If another text field stays open, the selection stays for the next try.
+    if (opened) {
+      hideMarkupBar();
+      document.getSelection()?.removeAllRanges();
+    }
+  } else {
+    hideMarkupBar();
+    document.getSelection()?.removeAllRanges();
+    void markText(action as MarkupSubtype, selection.parts);
+  }
+});
+
+/** Marks the selected text, one annotation per page. */
+async function markText(subtype: MarkupSubtype, parts: PageSelection[]): Promise<void> {
+  for (const part of parts) {
+    const uid = await sendEdit({ kind: "markup", subtype, pageIndex: part.pageIndex, quadPoints: part.quadPoints, text: "" });
+    if (uid === null) {
+      break;
+    }
+  }
 }
 
 /** The parts of a pdf.js PDFPageView that the comments use. */
@@ -684,8 +995,8 @@ const commentsPanel: SidebarPanel = {
   name: "Comments",
   element: ui.comments,
   actions: ui.commentsActions,
-  isEmpty: () => commentsView.count === 0,
-  available: () => commentsView.count > 0,
+  isEmpty: () => commentsView.count === 0 && !commentsView.hasDraft,
+  available: () => commentsView.count > 0 || commentsView.hasDraft,
   badge: () => String(commentsView.count),
   shown: () => commentsView.restoreScroll(),
 };
@@ -1052,6 +1363,11 @@ ui.findPrev.addEventListener("click", () => find(true, true));
 
 window.addEventListener("keydown", (event) => {
   const mod = event.ctrlKey || event.metaKey;
+  if (event.key === "Escape" && placingNote) {
+    event.preventDefault();
+    setPlacingNote(false);
+    return;
+  }
   if (mod && !event.altKey && event.key.toLowerCase() === "f") {
     event.preventDefault();
     ui.find.focus();
@@ -1096,6 +1412,20 @@ window.addEventListener("keydown", (event) => {
   userNavigated();
   event.preventDefault();
 });
+
+// Undo and Redo in a text field undo the typing. VS Code gets the keys of the
+// webview, and for an editor with comment edits, its Undo would undo the
+// last edit of the comments. The browser undoes the typing itself.
+window.addEventListener(
+  "keydown",
+  (event) => {
+    const key = event.key.toLowerCase();
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && (key === "z" || key === "y") && isEditable(event.target)) {
+      event.stopPropagation();
+    }
+  },
+  true,
+);
 
 /** Whether the keys typed into this element are its own: a form field or editable text. */
 function isEditable(target: EventTarget | null): boolean {
@@ -1222,6 +1552,12 @@ window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
       break;
     case "checkFocus":
       postFocus(document.hasFocus());
+      break;
+    case "commentAuthor":
+      commentsView.setAuthor(typeof message.author === "string" ? message.author.trim() : "");
+      break;
+    case "editResult":
+      onEditResult(message);
       break;
   }
 });

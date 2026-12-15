@@ -1,11 +1,15 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
-import type { PdfDocument } from "./pdfDocument";
+import { commentAuthor, type EditRequest } from "./commentEditing";
+import type { DocumentContent, PdfDocument } from "./pdfDocument";
 import type { PrintServer } from "./printServer";
 import { buildWebviewHtml } from "./webviewHtml";
 
-/** Why the extension sends the file to the webview. */
-type LoadReason = "initial" | "change" | "manual" | "retry";
+/**
+ * Why the extension sends the file to the webview. "edit": the comment edits
+ * changed, the file did not.
+ */
+type LoadReason = "initial" | "change" | "edit" | "manual" | "retry";
 
 /** Messages from the webview, see webview/main.ts. */
 type WebviewMessage =
@@ -18,10 +22,14 @@ type WebviewMessage =
   | { type: "history"; canGoBack: boolean; canGoForward: boolean }
   | { type: "focus"; focused: boolean }
   | { type: "print"; data: Uint8Array }
-  | { type: "moveComments"; side: Side };
+  | { type: "moveComments"; side: Side }
+  | { type: "editComment"; requestId: number; base: number; edit: EditRequest; save?: boolean };
 
 /** A sidebar of the viewer. */
 type Side = "left" | "right";
+
+/** Makes a comment edit of the webview. Returns the uid of the edit, or null if it is not made. */
+export type CommentEditor = (document: PdfDocument, request: EditRequest, base: number) => Promise<string | null>;
 
 /** Whether the webview has positions for Back and Forward. */
 export interface HistoryState {
@@ -54,9 +62,9 @@ let passwordPrompts: Promise<void> = Promise.resolve();
 /**
  * A reload for a stronger reason replaces a waiting reload for a weaker one,
  * not the other way round: "manual" reads the file even if its bytes did not
- * change, "change" does not.
+ * change, "change" does not, and "edit" does not read the file.
  */
-const LOAD_PRIORITY: Record<LoadReason, number> = { change: 0, retry: 1, manual: 2, initial: 3 };
+const LOAD_PRIORITY: Record<LoadReason, number> = { edit: 0, change: 1, retry: 2, manual: 3, initial: 4 };
 
 /**
  * Connects one webview panel to one PdfDocument: reads the file, sends the
@@ -87,7 +95,7 @@ export class PdfPreview {
 
   private loadId = 0;
   /** The last content sent to the webview. */
-  private sent: { id: number; hash: string } | undefined;
+  private sent: { id: number; hash: string; comments: string } | undefined;
   /** Stat of the last file content that was read, sent or not. */
   private seen: { mtime: number; size: number } | undefined;
   /** Last stat that the poll reported as a change. */
@@ -103,6 +111,7 @@ export class PdfPreview {
     readonly document: PdfDocument,
     readonly panel: vscode.WebviewPanel,
     private readonly printServer: PrintServer,
+    private readonly editComment: CommentEditor,
   ) {
     const webviewRoot = vscode.Uri.joinPath(extensionUri, "dist", "webview");
     panel.webview.options = { enableScripts: true, localResourceRoots: [webviewRoot] };
@@ -117,6 +126,7 @@ export class PdfPreview {
         void this.load("change");
       }),
       document.onDidDelete(() => this.post({ type: "fileDeleted" })),
+      document.onDidChangeContent(() => void this.load("edit")),
       panel.onDidChangeViewState(() => {
         if (!panel.active && this.focused) {
           // A hidden webview does not always tell that it lost the focus.
@@ -136,6 +146,9 @@ export class PdfPreview {
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration("pdfLive.comments.location")) {
           this.post({ type: "commentsLocation", side: commentsLocation() });
+        }
+        if (event.affectsConfiguration("pdfLive.comments.author")) {
+          this.post({ type: "commentAuthor", author: commentAuthor() });
         }
       }),
     );
@@ -197,8 +210,9 @@ export class PdfPreview {
     switch (message.type) {
       case "ready":
         this.ready = true;
-        // A change of the setting while the webview loaded did not reach it.
+        // A change of the settings while the webview loaded did not reach it.
         this.post({ type: "commentsLocation", side: commentsLocation() });
+        this.post({ type: "commentAuthor", author: commentAuthor() });
         if (this.fragment !== undefined) {
           // Before the first load, so that the target replaces the saved position.
           this.post({ type: "showFragment", fragment: this.fragment });
@@ -240,6 +254,20 @@ export class PdfPreview {
       case "moveComments":
         await setCommentsLocation(message.side === "right" ? "right" : "left");
         break;
+      case "editComment": {
+        let uid: string | null = null;
+        try {
+          uid = await this.editComment(this.document, message.edit, message.base);
+        } catch (error) {
+          void vscode.window.showErrorMessage(`Cannot change the comments of ${this.fileName()}: ${String(error)}`);
+        }
+        this.post({ type: "editResult", requestId: message.requestId, applied: uid !== null, uid });
+        if (uid !== null && message.save === true && this.panel.active) {
+          // Ctrl+S in the text field of a comment: the webview keeps the key from VS Code.
+          await vscode.commands.executeCommand("workbench.action.files.save");
+        }
+        break;
+      }
       case "openExternal": {
         let uri: vscode.Uri;
         try {
@@ -382,8 +410,36 @@ export class PdfPreview {
   }
 
   private async readAndSend(reason: LoadReason): Promise<void> {
+    const content = (reason === "edit" ? this.document.current() : undefined) ?? (await this.read(reason));
+    if (!content || this.disposed) {
+      return;
+    }
+    const comments = { base: content.base, uids: content.uids, readOnly: content.readOnly ?? null };
+    const commentsKey = JSON.stringify(comments);
+    if ((reason === "change" || reason === "edit") && content.hash === this.sent?.hash && commentsKey === this.sent.comments) {
+      // Same bytes and comment information as the document on screen or on
+      // its way there. A failed load is sent again with reason "retry", not
+      // "change".
+      return;
+    }
+
+    const id = ++this.loadId;
+    this.sent = { id, hash: content.hash, comments: commentsKey };
+    this.post({
+      type: "load",
+      id,
+      // Copy into a new buffer: a Node Buffer can be a view into a larger pool.
+      data: new Uint8Array(content.bytes),
+      reload: reason !== "initial",
+      comments,
+    });
+  }
+
+  /** Reads the file. Returns undefined if the file cannot be read or is not complete yet. */
+  private async read(reason: LoadReason): Promise<DocumentContent | undefined> {
     let stat: vscode.FileStat;
     let data: Uint8Array;
+    const start = this.document.readStarted();
     try {
       stat = await vscode.workspace.fs.stat(this.document.uri);
       data = await vscode.workspace.fs.readFile(this.document.uri);
@@ -393,10 +449,10 @@ export class PdfPreview {
       } else {
         this.post({ type: "error", message: `Cannot read ${this.fileName()}: ${String(error)}` });
       }
-      return;
+      return undefined;
     }
     if (this.disposed) {
-      return;
+      return undefined;
     }
     this.seen = { mtime: stat.mtime, size: stat.size };
 
@@ -407,22 +463,11 @@ export class PdfPreview {
       if (this.incompleteChecks < INCOMPLETE_RETRY_MAX) {
         this.incompleteChecks++;
         this.scheduleRetry(INCOMPLETE_RETRY_MS);
-        return;
+        return undefined;
       }
     }
     this.incompleteChecks = 0;
-
-    const hash = createHash("sha1").update(data).digest("hex");
-    if (reason === "change" && hash === this.sent?.hash) {
-      // Same bytes as the document on screen or on its way there. A failed
-      // load is sent again with reason "retry", not "change".
-      return;
-    }
-
-    const id = ++this.loadId;
-    this.sent = { id, hash };
-    // Copy into a new buffer: a Node Buffer can be a view into a larger pool.
-    this.post({ type: "load", id, data: new Uint8Array(data), reload: reason !== "initial" });
+    return this.document.contentFor(data, start);
   }
 
   /**

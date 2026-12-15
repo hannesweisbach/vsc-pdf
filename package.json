@@ -1,7 +1,7 @@
 {
   "name": "pdf-live",
   "displayName": "PDF Live",
-  "description": "PDF viewer based on pdf.js: table of contents, comments, links with Back and Forward, find, forms and print. Reloads the PDF when the file changes.",
+  "description": "PDF viewer based on pdf.js: table of contents, comments (read, add, reply, highlight), links with Back and Forward, find, forms and print. Reloads the PDF when the file changes.",
   "version": "0.3.0",
   "publisher": "hannesweisbach",
   "license": "MIT",
@@ -29,7 +29,8 @@
     "toc",
     "outline",
     "comments",
-    "annotations"
+    "annotations",
+    "highlight"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -175,6 +176,11 @@
           ],
           "description": "Where the viewer shows the comments of a PDF: notes, highlights and other markup annotations. The Move button in the header of the comments also changes this setting."
         },
+        "pdfLive.comments.author": {
+          "type": "string",
+          "default": "",
+          "description": "Your name in the comments that you write. The viewer marks the comments with this name as yours, and asks before it changes or deletes comments of other people. PDF Live asks for the name with your first comment."
+        },
         "pdfLive.reloadDelay": {
           "type": "number",
           "default": 300,
@@ -188,7 +194,7 @@
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit -p . && tsc --noEmit -p webview",
-    "test": "npm run build && node --test test/extension.test.mjs test/webview.test.mjs test/firefox.test.mjs",
+    "test": "npm run build && node --test test/pdf.test.mjs test/extension.test.mjs test/webview.test.mjs test/firefox.test.mjs",
     "fixtures": "./test/make-fixtures.sh",
     "package": "npm run typecheck && npm run build -- --production && vsce package --no-dependencies"
   },

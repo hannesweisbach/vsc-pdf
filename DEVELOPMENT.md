@@ -21,10 +21,14 @@ code --install-extension pdf-live-<version>.vsix
 ## Tests
 
 ```sh
-npm run fixtures     # builds test/fixtures/*.pdf, needs pdflatex
+npm run fixtures     # builds test/fixtures/*.pdf, needs pdflatex and qpdf
 npm test             # CHROME_PATH=/path/to/chrome selects the browser
 ```
 
+- `test/pdf.test.mjs` tests the PDF writer of the comments (`src/pdf`). It
+  applies edits to `comments.pdf` (cross-reference streams) and to
+  `comments-classic.pdf` (a cross-reference table), and reads the result
+  with pdf.js. If qpdf is installed, `qpdf --check` checks each result.
 - `test/extension.test.mjs` tests the extension host code (watcher events,
   `%%EOF` check, poll, hidden tabs, links with a fragment, the setting of the
   comments) with a stand-in for the `vscode` module.
@@ -72,14 +76,17 @@ and 28 pixels, on a light and on a dark background.
 | Path | Content |
 | --- | --- |
 | `src/pdfEditorProvider.ts` | Custom editor provider, links with a fragment |
-| `src/pdfDocument.ts` | File watcher and change delay |
+| `src/pdfDocument.ts` | File watcher and change delay, the comment edits: Undo, save, backup |
+| `src/commentEditing.ts` | Edits that the webview asks for: author, questions, date |
+| `src/pdf/` | PDF reader and writer for comments: objects, cross-reference sections, incremental update |
 | `src/pdfPreview.ts` | One editor panel: reads the file, sends it to the webview |
 | `src/webviewHtml.ts` | Webview HTML and Content Security Policy |
 | `webview/main.ts` | Loading, view swap on reload, toolbar, find, the panels of the sidebars |
 | `webview/docView.ts` | One pdf.js viewer for one loaded document |
 | `webview/sidebar.ts` | Sidebar on the left or right: panels, tabs, show and hide, width |
 | `webview/outline.ts` | TOC tree |
-| `webview/comments.ts` | Comments: reads the annotations of a document, the list in the sidebar |
+| `webview/comments.ts` | Comments: reads the annotations of a document, the list in the sidebar, its text fields |
+| `webview/annotate.ts` | Positions of new comments: a click on a page, the selected text |
 | `webview/history.ts` | Positions for Back and Forward |
 | `src/printServer.ts` | Local web server for the print page |
 | `webview/print.ts` | Print page in the browser: shows the document, opens the print dialog |
@@ -111,6 +118,82 @@ A tab in the background does not reload. It reloads when it becomes visible.
 A reload that comes while the extension reads the file waits until the read
 is done. Of several waiting reloads, the strongest stays: **Reload Document**
 also loads unchanged content, a change event does not.
+
+## How comments are written
+
+pdf.js can save some annotation types, but no notes and no replies (`/IRT`),
+so the extension has a writer of its own in `src/pdf/`. It reads the
+cross-reference tables and streams, object streams and hybrid files, and
+appends the new and changed objects as an incremental update: the bytes of
+the file stay as they are. The update has a cross-reference stream if the
+file ends with one, else a table. In a hybrid file, the table of a section
+comes before its `/XRefStm` stream (7.5.8.4), as in pdf.js. Encrypted files
+are refused.
+
+`PdfDocument` keeps the file as it was read (the base) and the list of edits.
+The editors show the base with all edits applied. Undo removes an edit from
+the list, Redo puts it back. A save writes the base with all edits, so Undo
+after a save also works: the next save leaves the comment out. The document
+keeps a copy of the edit list of the last save. Revert goes back to that
+list, also to a saved edit that Undo has removed since, because VS Code goes
+back to the Undo step of the save.
+
+A new edit is applied before it gets an Undo step. If the file cannot take
+it, for example because its comment is gone, the extension refuses it with a
+message. If the edits cannot be applied at all, the editors show the file as
+it was saved, without the new comments, and a save is refused until Undo or
+Revert.
+
+VS Code counts the edits that it knows when it gets the answer to a save as
+saved. So one save runs at a time, and a new edit from a webview waits until
+the answer is sent: a timer after `saveCustomDocument()` resolves. Undo and
+Redo do not wait. If they change the edits during the write, the save writes
+the file again, until the edits stop changing. An Undo after the last check
+and before VS Code has the answer can still be counted as saved.
+
+A backup (hot exit) is JSON, version 3, with all edits. After a save, it also
+has the edit list of the save, the hash of the saved file, and the length
+and hash of the base. A restored editor whose file is still as it was saved
+takes the start of the file as the base, so it can change and undo the saved
+comments. A restored editor that has not read the file yet writes its
+restored state into its own backup. Edits in a backup are checked: those that
+are not valid are left out with a message. Backups of version 1 and 2 can
+still be read.
+
+The writer gives the same bytes for the same base and edits: the name
+(`/NM`) of a new annotation is the uid of its edit, new objects get the
+numbers after the last one of the file without gaps, and the new file ID is
+an MD5 hash of the update. So the file that a save writes has the hash of
+the content on screen, and its file event does not reload the viewer.
+
+Bytes on disk that differ from the last save (or from the base, before a
+save) are a change on disk, for example a new LaTeX build. They become the
+new base. The saved edits are dropped (they were in the old file), and the
+edits that are not saved apply to the new file. An edit of a comment of the
+file names the comment by its pdf.js ID and a key: subtype, `/NM`, author
+and text. In a new build, the comment can have another ID: the writer finds
+it by its key, or drops the edit. A saved edit can have changed the text of
+the comment: the keys of all edits, also of those that Undo has removed,
+follow the texts of the saved edits. That needs no old file, for example
+after a restore, and the ID is only a hint. The keys change in the edit
+objects, because the Undo and Redo steps of VS Code hold them. An edit of a comment that a saved edit made names it by uid:
+the writer finds it in the new file by its `/NM`. A read that overlaps a
+write of a save does not count: it can have the file from before the write,
+or a part of it. A base that the writer cannot read, for example a part of a
+build, keeps the edits for the next base, and Save and Save As are refused
+meanwhile.
+
+The webview sends the base of the comments in its list with each edit. The
+extension refuses an edit that names a comment by its ID for another base:
+after a reload, the list can still show the comments of the file before.
+With a new base, an open text field goes to the comment with the same
+subtype, author and text, because the ID can be another comment now. While
+the file takes no comments, for example during a build, a text field with
+typed text stays open, but cannot send.
+
+A new annotation has a new ID with each change of the edits. The webview
+gets the uid of the edit of each new annotation with each load, and names
+new annotations by uid in its edits.
 
 ## Password prompts
 

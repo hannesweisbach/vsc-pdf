@@ -7,7 +7,8 @@ code, your notes or its LaTeX source.
 - **Table of contents:** the sidebar shows the outline of the PDF with page
   numbers. The entry of the section in view is marked.
 - **Comments:** notes, highlights and other markup of the PDF are in a list.
-  A click on a comment goes to it.
+  A click on a comment goes to it. Add notes, mark text, reply to comments,
+  and change or delete them. A save writes the comments into the PDF file.
 - **Navigation:** links in the PDF, Back and Forward (also with the mouse
   buttons), page numbers, zoom (also Ctrl + mouse wheel) and find (Ctrl+F).
 - **Links to a page:** a link such as `datasheet.pdf#page=12` in a Markdown
@@ -73,7 +74,39 @@ Otherwise, it changes the user settings.
 
 **PDF Live: Toggle Comments** shows and hides the comments.
 
-The viewer cannot add, change or delete comments.
+### Write comments
+
+- **Add a note:** click **Add Note** (the speech bubble in the toolbar), then
+  click on the page where the note goes. Type the text, then press
+  Ctrl+Enter or click **Save**. Escape cancels.
+- **Mark text:** select text on the page. A small toolbar shows above it:
+  **Highlight**, **Underline**, **Strike Out**, and **Highlight and
+  Comment**, which also opens a text field for a comment.
+- **Reply, edit, delete:** select a comment in the list. Its header shows the
+  buttons **Reply**, **Edit** and **Delete**. A reply has **Edit** and
+  **Delete**. Delete also deletes the replies to the comment.
+
+With your first comment, PDF Live asks for your name and keeps it in the
+setting `pdfLive.comments.author`. Your name is the author of your comments.
+In the list, the comments with your name have the mark **You**, also the ones
+that you wrote with another program under the same name. Before PDF Live
+changes or deletes comments of other people, it asks you.
+
+As in a text file, the changes stay in the editor until you save them
+(Ctrl+S), and the tab shows that the file has unsaved changes. Ctrl+Z undoes
+a change, also after a save while the file is open. In a text field, Ctrl+Z
+undoes the typing. PDF Live adds the changes at the end of the PDF file (an
+incremental update) and keeps the rest of the file as it is. Other PDF
+programs, for example Acrobat, Okular and Firefox, show the comments.
+
+If the file changes on disk while you have unsaved changes, for example after
+a LaTeX build, PDF Live applies them to the new file. A change of a comment
+that is not in the new file is dropped, and a message tells you. Comments that
+you save into the output of a tool such as LaTeX are gone after the next
+build: the tool writes a new file.
+
+Encrypted PDF files (for example password-protected ones) cannot get
+comments.
 
 ## Back and Forward
 
@@ -175,6 +208,7 @@ PDF files.
 | `pdfLive.defaultZoom` | `auto` | Zoom level when a PDF is opened for the first time: `auto`, `page-width`, `page-fit` or `page-actual`. |
 | `pdfLive.reloadDelay` | `300` | Time in ms without further file change events before the reload starts. |
 | `pdfLive.comments.location` | `left` | The sidebar that shows the comments: `left` (a tab next to the table of contents) or `right`. |
+| `pdfLive.comments.author` | (empty) | Your name in the comments that you write. PDF Live asks for it with your first comment. |
 
 Commands: **PDF Live: Reload Document**, **PDF Live: Toggle Table of
 Contents**, **PDF Live: Toggle Comments**, **PDF Live: Go Back**, **PDF Live:
@@ -182,8 +216,11 @@ Go Forward**, **PDF Live: Print in Browser**.
 
 ## Limitations
 
-- No thumbnails. The viewer cannot save form fields, and cannot add or change
-  comments.
+- No thumbnails. The viewer cannot save form fields.
+- New comments are notes and marked text (highlight, underline, strikeout):
+  no drawings, text boxes or stamps.
+- The marked area of a new highlight can be a little off the text: the text
+  that you select is placed in a browser font, not in the font of the PDF.
 - Printing needs a web browser that can show PDF files.
 - A link in a PDF to a local file, for example `\href{other.pdf#page=3}{text}`
   in LaTeX, has no effect.
