@@ -1548,7 +1548,7 @@ test("webview", async (t) => {
     assert.equal(await page.isDisabled("#pr-add-note"), false);
     // The buttons show on the selected comment.
     await card("Carl").click();
-    assert.deepEqual(await card("Carl").locator(".pr-comment-action").evaluateAll((b) => b.map((e) => e.title)), ["Reply", "Edit", "Delete"]);
+    assert.deepEqual(await card("Carl").locator(".pr-comment-action").evaluateAll((b) => b.map((e) => e.title)), ["Reply", "Edit (Double-Click)", "Delete"]);
     assert.equal(await card("Carl").locator(".pr-comment-action").first().isVisible(), true);
     assert.equal(await card("Cite the 2019").locator(".pr-comment-action").first().isVisible(), false);
   });
@@ -1769,6 +1769,16 @@ test("webview", async (t) => {
     await answer(second, true);
   });
 
+  /**
+   * A click on an empty part of page 1, near its bottom: at `fx` of its width,
+   * `dy` above its lower edge. The bottom of the page is in view first.
+   */
+  const clickPage = async (fx = 0.95, dy = 20) => {
+    await page.locator('.page[data-page-number="1"]').evaluate((e) => e.scrollIntoView({ block: "end" }));
+    const box = await page.locator('.page[data-page-number="1"] .canvasWrapper').boundingBox();
+    await page.mouse.click(box.x + box.width * fx, box.y + box.height - dy);
+  };
+  let agreed = null;
   /** Waits until the list has (or does not have) the comment of Anna that an earlier test deleted: it is in the rebuilt file. */
   const waitForRebuilt = (shown) =>
     page.waitForFunction(
@@ -1776,6 +1786,127 @@ test("webview", async (t) => {
       shown,
       { timeout: 5000 },
     );
+
+  await t.test("comment editing: a click outside the text field sends its text", async () => {
+    await card("Carl").click();
+    await card("Carl").locator('.pr-comment-head [data-action="reply"]').first().click();
+    await page.keyboard.type("Agreed.");
+    // A click on another comment: the reply goes out, and the other comment is selected.
+    await card("Rephrase").click();
+    const message = await nextEdit();
+    assert.deepEqual(message.edit, { kind: "reply", target: { id: "14R" }, text: "Agreed." });
+    agreed = await answer(message, true);
+    await page.waitForFunction(() => !document.querySelector(".pr-comment-editor"));
+    const list = await commentList();
+    assert.deepEqual(list.find((c) => c.author === "Carl").replies, ["Anna: Noted, thanks.", "Anna: Agreed."]);
+    assert.deepEqual(
+      list.filter((c) => c.selected).map((c) => c.text),
+      ["Rephrase this sentence."],
+    );
+  });
+
+  await t.test("comment editing: a click outside closes a text field with nothing to send", async () => {
+    const before = await editsPosted();
+    // An unchanged comment.
+    await card("Carl").click();
+    await card("Carl").locator('.pr-comment-head [data-action="edit"]').first().click();
+    await textField().waitFor();
+    await clickPage();
+    await page.waitForFunction(() => !document.querySelector(".pr-comment-editor"));
+    // An empty reply.
+    await card("Carl").click();
+    await card("Carl").locator('.pr-comment-head [data-action="reply"]').first().click();
+    await textField().waitFor();
+    await clickPage();
+    await page.waitForFunction(() => !document.querySelector(".pr-comment-editor"));
+    // A new note without text.
+    await page.click("#pr-add-note");
+    await clickPage(0.5, 80);
+    await textField().waitFor();
+    await clickPage();
+    await page.waitForFunction(() => !document.querySelector(".pr-comment-draft"));
+    assert.equal(await page.locator(".pr-note-marker").count(), 0);
+    assert.equal(await editsPosted(), before, "no edit");
+  });
+
+  await t.test("comment editing: a double click on a comment opens its text field", async () => {
+    // A reply.
+    await card("Carl").locator(".pr-comment-reply", { hasText: "Agreed." }).locator(".pr-comment-text").dblclick();
+    await textField().waitFor();
+    assert.equal(await textField().inputValue(), "Agreed.");
+    assert.equal(await page.evaluate(() => getSelection().isCollapsed), true, "no word is selected");
+    await textField().fill("Agreed!");
+    await page.keyboard.press("Control+Enter");
+    const message = await nextEdit();
+    assert.deepEqual(message.edit, { kind: "edit", target: { uid: agreed }, text: "Agreed!", authors: ["Anna"] });
+    await answer(message, true);
+    await page.waitForFunction(() => !document.querySelector(".pr-comment-editor"));
+    // The comment of the thread, on its heading.
+    await card("Carl").locator(":scope > .pr-comment-head .pr-comment-author").dblclick();
+    assert.equal(await textField().inputValue(), "A note without a date.");
+    // From the unchanged text field to the one of another comment.
+    await card("Carl").locator(".pr-comment-reply", { hasText: "Agreed!" }).locator(".pr-comment-text").dblclick();
+    await page.waitForFunction(() => document.querySelector(".pr-comment-editor textarea")?.value === "Agreed!");
+    assert.equal(await page.locator(".pr-comment-editor").count(), 1);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator(".pr-comment-editor").count(), 0);
+  });
+
+  await t.test("comment editing: a new note waits until the one before it is made", async () => {
+    await page.click("#pr-add-note");
+    await clickPage(0.3, 80);
+    await textField().waitFor();
+    await page.keyboard.type("First note.");
+    // The click on Add Note sends the first note. The extension has not answered yet.
+    await page.click("#pr-add-note");
+    const message = await nextEdit();
+    await clickPage(0.6, 80);
+    assert.equal(await page.locator(".pr-note-marker").count(), 1, "the marker of the first note stays");
+    assert.equal(await textField().inputValue(), "First note.");
+    await answer(message, true);
+    await page.waitForFunction(() => !document.querySelector(".pr-comment-draft"));
+    assert.equal(await page.locator(".pr-note-marker").count(), 0);
+    // The click that did not place the second note: the next click places it.
+    assert.equal(await page.getAttribute("#pr-add-note", "aria-pressed"), "true");
+    await clickPage(0.6, 80);
+    await textField().waitFor();
+    assert.equal(await page.locator(".pr-note-marker").count(), 1);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator(".pr-note-marker").count(), 0);
+  });
+
+  await t.test("comment editing: Highlight and Comment keeps the selection if another text field stays open", async () => {
+    await card("Carl").click();
+    await card("Carl").locator('.pr-comment-head [data-action="edit"]').first().click();
+    await textField().fill("Sent by the click on Comment.");
+    await page.evaluate(() => {
+      const layer = document.querySelector('.page[data-page-number="1"] .textLayer');
+      const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const start = node.data.indexOf("This sentence is marked.");
+        if (start >= 0) {
+          const range = document.createRange();
+          range.setStart(node, start);
+          range.setEnd(node, start + "This sentence is marked.".length);
+          node.parentElement.scrollIntoView({ block: "center" });
+          getSelection().removeAllRanges();
+          getSelection().addRange(range);
+          return;
+        }
+      }
+    });
+    await page.evaluate(() => document.querySelector(".pr-viewer-container:not(.pr-staging)").dispatchEvent(new PointerEvent("pointerup", { bubbles: true })));
+    await page.waitForSelector("#pr-markup-bar:not([hidden])");
+    // The click sends the change of the comment; the extension has not answered yet.
+    await page.click('#pr-markup-bar [data-markup="Comment"]');
+    const message = await nextEdit();
+    assert.equal(message.edit.kind, "edit");
+    assert.equal(await page.locator(".pr-comment-draft").count(), 0);
+    assert.equal(await page.evaluate(() => getSelection().toString()), "This sentence is marked.");
+    await answer(message, false);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => getSelection().removeAllRanges());
+  });
 
   await t.test("comment editing: a text field stays with its comment in a new build", async () => {
     const rebuilt = readFileSync(join(fixtures, "comments-classic.pdf"));
@@ -1814,6 +1945,32 @@ test("webview", async (t) => {
     assert.equal(await card("Rephrase it later.").count(), 1);
   });
 
+  await t.test("comment editing: typed text stays while the file takes no comments", async () => {
+    await card("Carl").click();
+    await card("Carl").locator('.pr-comment-head [data-action="reply"]').first().click();
+    await page.keyboard.type("Typed during the build.");
+    await loadEdited(true, { readOnly: "The file cannot be read." });
+    await page.waitForFunction(() => document.getElementById("pr-add-note").disabled);
+    assert.equal(await textField().inputValue(), "Typed during the build.");
+    assert.equal(await page.isDisabled(".pr-comment-editor .pr-button:not(.pr-button-secondary)"), true, "it cannot be sent");
+    await page.keyboard.type(" More.");
+    const before = await editsPosted();
+    await page.keyboard.press("Control+Enter");
+    await clickPage();
+    assert.equal(await editsPosted(), before, "no edit");
+    assert.equal(await textField().inputValue(), "Typed during the build. More.", "the text field stays");
+
+    await loadEdited();
+    await page.waitForFunction(() => !document.getElementById("pr-add-note").disabled);
+    await textField().focus();
+    await page.keyboard.press("Control+Enter");
+    const message = await nextEdit();
+    assert.deepEqual(message.edit, { kind: "reply", target: { id: "14R" }, text: "Typed during the build. More." });
+    await answer(message, false);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator(".pr-comment-editor").count(), 0);
+  });
+
   await t.test("comment editing: an annotation whose subtype is the name of an object property is not a comment", async () => {
     const rebuilt = readFileSync(join(fixtures, "comments-classic.pdf"));
     // The same length: the offsets of the objects stay.
@@ -1835,6 +1992,8 @@ test("webview", async (t) => {
     await page.waitForFunction(() => document.getElementById("pr-add-note").disabled);
     assert.match(await page.getAttribute("#pr-add-note", "title"), /encrypted/);
     assert.equal(await page.locator(".pr-comment-action").count(), 0);
+    await card("Carl").locator(".pr-comment-text").first().dblclick();
+    assert.equal(await page.locator(".pr-comment-editor").count(), 0, "a double click opens no text field");
   });
 
   // The Sidebar class, in the HTML and CSS of the webview, with panels of the test.
