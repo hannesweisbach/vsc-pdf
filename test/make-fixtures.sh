@@ -7,6 +7,8 @@
 #   comments.pdf  2 pages with comments: a note with two replies, a highlight,
 #                 a hidden note, a strikeout without text, a note without a date;
 #                 then a landscape page without comments, wider than the others
+#   comments-classic.pdf  comments.pdf with a cross-reference table in place of
+#                 streams, and without object streams (needs qpdf)
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p fixtures build
@@ -138,5 +140,6 @@ write_tex b doc-b
 write_form
 write_encrypted
 write_comments
+qpdf --object-streams=disable --compress-streams=y fixtures/comments.pdf fixtures/comments-classic.pdf
 rm -rf build
 ls -l fixtures

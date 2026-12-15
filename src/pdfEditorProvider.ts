@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
-import { PdfDocument } from "./pdfDocument";
+import { EDIT_LABELS, makeEdit, type EditRequest } from "./commentEditing";
+import { PdfDocument, sentence } from "./pdfDocument";
 import { PdfPreview } from "./pdfPreview";
 import type { PrintServer } from "./printServer";
 
@@ -16,8 +17,12 @@ class LinkDocument implements vscode.CustomDocument {
   }
 }
 
-export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<PdfDocument | LinkDocument> {
+export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfDocument | LinkDocument> {
   static readonly viewType = "pdfLive.viewer";
+
+  private readonly onDidChangeCustomDocumentEmitter = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<PdfDocument>>();
+  /** Each comment edit, for the dirty state of the editor and for Undo and Redo. */
+  readonly onDidChangeCustomDocument = this.onDidChangeCustomDocumentEmitter.event;
 
   /** The preview in the active editor tab, used by the commands. */
   activePreview: PdfPreview | undefined;
@@ -31,8 +36,69 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
     private readonly printServer: PrintServer,
   ) {}
 
-  openCustomDocument(uri: vscode.Uri): PdfDocument | LinkDocument {
-    return uri.fragment ? new LinkDocument(uri) : new PdfDocument(uri);
+  openCustomDocument(uri: vscode.Uri, context?: vscode.CustomDocumentOpenContext): PdfDocument | LinkDocument | Thenable<PdfDocument> {
+    if (uri.fragment) {
+      return new LinkDocument(uri);
+    }
+    const backup = context?.backupId;
+    if (backup === undefined) {
+      return new PdfDocument(uri);
+    }
+    // VS Code restores the edits that were not saved when it closed.
+    return PdfDocument.readBackup(vscode.Uri.parse(backup)).then(
+      (restored) => new PdfDocument(uri, restored),
+      () => new PdfDocument(uri),
+    );
+  }
+
+  async saveCustomDocument(document: PdfDocument | LinkDocument): Promise<void> {
+    if (document instanceof PdfDocument) {
+      await document.save();
+    }
+  }
+
+  async saveCustomDocumentAs(document: PdfDocument | LinkDocument, destination: vscode.Uri): Promise<void> {
+    if (document instanceof PdfDocument) {
+      await document.saveAs(destination);
+    }
+  }
+
+  async revertCustomDocument(document: PdfDocument | LinkDocument): Promise<void> {
+    if (document instanceof PdfDocument) {
+      await document.revert();
+    }
+  }
+
+  async backupCustomDocument(document: PdfDocument | LinkDocument, context: vscode.CustomDocumentBackupContext): Promise<vscode.CustomDocumentBackup> {
+    if (document instanceof PdfDocument) {
+      await document.backup(context.destination);
+    }
+    return {
+      id: context.destination.toString(),
+      delete: () => void Promise.resolve(vscode.workspace.fs.delete(context.destination)).catch(() => undefined),
+    };
+  }
+
+  /** Makes a comment edit that a webview asks for. Returns its uid, or null. */
+  private async editComment(document: PdfDocument, request: EditRequest, base: number): Promise<string | null> {
+    const edit = await makeEdit(document, request, base);
+    if (!edit) {
+      return null;
+    }
+    // Not during a save: VS Code would count the edit as saved.
+    await document.whenEditable();
+    const problem = document.tryAddEdit(edit);
+    if (problem !== undefined) {
+      void vscode.window.showWarningMessage(`PDF Live cannot make this change of the comments: ${sentence(problem)}`);
+      return null;
+    }
+    this.onDidChangeCustomDocumentEmitter.fire({
+      document,
+      label: EDIT_LABELS[request.kind],
+      undo: () => document.removeEdit(edit.uid),
+      redo: () => document.addEdit(edit),
+    });
+    return edit.uid;
   }
 
   resolveCustomEditor(document: PdfDocument | LinkDocument, panel: vscode.WebviewPanel): void {
@@ -40,7 +106,9 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       void this.openLink(document.uri, panel);
       return;
     }
-    const preview = new PdfPreview(this.extensionUri, document, panel, this.printServer);
+    const preview = new PdfPreview(this.extensionUri, document, panel, this.printServer, (d, request, base) =>
+      this.editComment(d, request, base),
+    );
     this.previews.add(preview);
     const key = document.uri.toString();
     const fragment = this.pendingFragments.get(key);

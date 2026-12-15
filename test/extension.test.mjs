@@ -144,6 +144,27 @@ const vscode = {
           throw new FileSystemError("FileNotFound");
         }
       },
+      /** A promise that each write waits for, or undefined. */
+      writeGate: undefined,
+      /** The number of writes, the writes that run, and the most that ran at one time. */
+      writeCount: 0,
+      writing: 0,
+      maxWriting: 0,
+      async writeFile(uri, data) {
+        const fs = vscode.workspace.fs;
+        fs.writeCount++;
+        fs.writing++;
+        fs.maxWriting = Math.max(fs.maxWriting, fs.writing);
+        try {
+          await fs.writeGate;
+          writeFileSync(uri.fsPath, data);
+        } finally {
+          fs.writing--;
+        }
+      },
+      async delete(uri) {
+        rmSync(uri.fsPath);
+      },
     },
     /** As VS Code for a file outside the workspace: the full path. */
     asRelativePath: (uri) => (typeof uri === "string" ? uri : uri.fsPath),
@@ -192,10 +213,13 @@ const vscode = {
       vscode.window.errors.push(text);
     },
     warnings: [],
+    /** The options of each warning: { modal, detail } or undefined. */
+    warningOptions: [],
     /** The button that the user clicks in the next warning. */
     warningAnswer: undefined,
-    async showWarningMessage(text) {
+    async showWarningMessage(text, ...rest) {
       vscode.window.warnings.push(text);
+      vscode.window.warningOptions.push(typeof rest[0] === "object" ? rest[0] : undefined);
       return vscode.window.warningAnswer;
     },
     /** The open input boxes. A test closes one with its answer(), undefined for no input. */
@@ -253,7 +277,7 @@ const vscode = {
 async function loadModule() {
   const result = await esbuild.build({
     stdin: {
-      contents: 'export { PdfEditorProvider } from "./src/pdfEditorProvider"; export { PrintServer, clientSocketUid, inlineDisposition, userRefusal } from "./src/printServer";',
+      contents: 'export { PdfEditorProvider } from "./src/pdfEditorProvider"; export { PrintServer, clientSocketUid, inlineDisposition, userRefusal } from "./src/printServer"; export { annotationKeys } from "./src/pdf/comments";',
       resolveDir: root,
       loader: "ts",
     },
@@ -426,8 +450,9 @@ test("extension host", async (t) => {
   await t.test("ready -> initial load with the file content", async () => {
     panel.receive({ type: "ready" });
     await waitFor(() => loads().length === 1, 1000, "initial load");
-    // In case the setting changed while the webview loaded.
+    // In case the settings changed while the webview loaded.
     assert.deepEqual(posted[0], { type: "commentsLocation", side: "left" });
+    assert.deepEqual(posted[1], { type: "commentAuthor", author: "" });
     assert.equal(lastLoad().reload, false);
     assert.deepEqual(Buffer.from(lastLoad().data), pdfA);
     ack();
@@ -742,9 +767,9 @@ test("links with a fragment", async (t) => {
     // target in place of the saved position.
     assert.deepEqual(
       panel.webview.posted.map((m) => m.type),
-      ["commentsLocation", "showFragment", "load"],
+      ["commentsLocation", "commentAuthor", "showFragment", "load"],
     );
-    assert.deepEqual(panel.webview.posted[1], { type: "showFragment", fragment: "page=5" });
+    assert.deepEqual(panel.webview.posted[2], { type: "showFragment", fragment: "page=5" });
     vscode.window.tabGroups.all = [];
   });
 
@@ -786,7 +811,7 @@ test("links with a fragment", async (t) => {
     await waitFor(() => opened[2].panel.webview.posted.some((m) => m.type === "load"), 1000, "load");
     assert.deepEqual(
       opened[2].panel.webview.posted.map((m) => m.type),
-      ["commentsLocation", "load"],
+      ["commentsLocation", "commentAuthor", "load"],
     );
   });
 
@@ -909,6 +934,784 @@ test("a reload that the viewer asks for while the file is read is not lost", asy
   await sleep(100);
   assert.equal(loads().length, 3, "the change does not load the same bytes once more");
 });
+
+test("comment edits: Undo, save, a new build of the file, backup, revert", async (t) => {
+  const { PdfEditorProvider, PrintServer } = await loadModule();
+  const fixtures = join(root, "test", "fixtures");
+  const original = readFileSync(join(fixtures, "comments.pdf"));
+  // The same comments with other object numbers, as after a new build.
+  const rebuilt = readFileSync(join(fixtures, "comments-classic.pdf"));
+  const folder = mkdtempSync(join(tmpdir(), "pdf-live-test-"));
+  const file = join(folder, "comments.pdf");
+  writeFileSync(file, original);
+  const printServer = new PrintServer(join(root, "dist", "webview"));
+  const provider = new PdfEditorProvider(Uri.file(root), printServer);
+  /** The events for the dirty state and Undo. */
+  const changes = [];
+  provider.onDidChangeCustomDocument((event) => changes.push(event));
+  const document = provider.openCustomDocument(Uri.file(file));
+  const watcher = watchers.at(-1);
+  const panel = createPanel();
+  const other = createPanel({ viewColumn: 2, active: false });
+  provider.resolveCustomEditor(document, panel);
+  provider.resolveCustomEditor(document, other);
+  const disposables = [panel, other, document];
+  t.after(() => {
+    for (const d of disposables) {
+      d.dispose();
+    }
+    printServer.dispose();
+    vscode.window.warningAnswer = undefined;
+    delete settings.values["pdfLive.comments.author"];
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const loadsOf = (p) => p.webview.posted.filter((m) => m.type === "load");
+  const loads = () => loadsOf(panel);
+  const lastLoad = () => loads().at(-1);
+  /** Waits for the next load of the panel. */
+  const nextLoad = async (p = panel) => {
+    const count = loadsOf(p).length;
+    await waitFor(() => loadsOf(p).length > count, 2000, "a load");
+    return loadsOf(p).at(-1);
+  };
+  const has = (data, text) => Buffer.from(data).includes(text);
+  let requestId = 0;
+  /** Sends an edit as the webview does. Returns whether the extension made it. */
+  const edit = async (request, base = lastLoad().comments.base) => {
+    const id = ++requestId;
+    panel.receive({ type: "editComment", requestId: id, base, edit: request });
+    const result = await waitFor(
+      () => panel.webview.posted.find((m) => m.type === "editResult" && m.requestId === id),
+      2000,
+      "the result of the edit",
+    );
+    return result.applied;
+  };
+
+  panel.receive({ type: "ready" });
+  other.receive({ type: "ready" });
+  await waitFor(() => loads().length === 1 && loadsOf(other).length === 1, 1000, "initial loads");
+  assert.deepEqual(lastLoad().comments, { base: 1, uids: {}, readOnly: null });
+  assert.deepEqual(Buffer.from(lastLoad().data), original);
+
+  let noteUid;
+  await t.test("the first comment asks for the name of the user", async () => {
+    const loaded = nextLoad();
+    const loadedOther = nextLoad(other);
+    const applied = edit({ kind: "note", pageIndex: 0, x: 100, y: 700, text: "A new note." });
+    await waitFor(() => vscode.window.inputBoxes.length === 1, 1000, "the prompt for the name");
+    vscode.window.inputBoxes[0].answer(" Dora ");
+    assert.equal(await applied, true);
+    assert.deepEqual(settings.updates.at(-1), ["pdfLive.comments.author", "Dora", vscode.ConfigurationTarget.Global]);
+    assert.deepEqual(panel.webview.posted.filter((m) => m.type === "commentAuthor").at(-1), { type: "commentAuthor", author: "Dora" });
+
+    const load = await loaded;
+    assert.ok(has(load.data, "/Contents (A new note.)") && has(load.data, "/T (Dora)"));
+    assert.deepEqual(load.data.subarray(0, original.length), new Uint8Array(original), "an incremental update");
+    const [[id, uid]] = Object.entries(load.comments.uids);
+    assert.match(id, /^\d+R$/);
+    noteUid = uid;
+    assert.deepEqual(Buffer.from((await loadedOther).data), Buffer.from(load.data), "every editor of the file shows the edit");
+    assert.equal(changes.length, 1);
+    assert.equal(changes[0].label, "Add Comment");
+    assert.equal(changes[0].document, document);
+  });
+
+  await t.test("Undo and Redo", async () => {
+    const withNote = lastLoad().data;
+    let loaded = nextLoad();
+    changes[0].undo();
+    assert.deepEqual(Buffer.from((await loaded).data), original);
+    loaded = nextLoad();
+    changes[0].redo();
+    assert.deepEqual(Buffer.from((await loaded).data), Buffer.from(withNote), "the same bytes again");
+  });
+
+  await t.test("save writes the content on screen, and its file event does not reload", async () => {
+    await provider.saveCustomDocument(document);
+    assert.deepEqual(readFileSync(file), Buffer.from(lastLoad().data));
+    const count = loads().length;
+    watcher.change.fire(Uri.file(file));
+    await sleep(RELOAD_DELAY * 4);
+    assert.equal(loads().length, count);
+  });
+
+  await t.test("Undo after a save removes the comment from the file with the next save", async () => {
+    let loaded = nextLoad();
+    changes[0].undo();
+    await loaded;
+    await provider.saveCustomDocument(document);
+    assert.deepEqual(readFileSync(file), original);
+    loaded = nextLoad();
+    changes[0].redo();
+    await loaded;
+    await provider.saveCustomDocument(document);
+    assert.ok(has(readFileSync(file), "(A new note.)"));
+  });
+
+  await t.test("a change or delete of comments of other people needs a confirmation", async () => {
+    const warnings = vscode.window.warnings;
+    assert.equal(await edit({ kind: "edit", target: { id: "1R" }, text: "Changed.", authors: ["Anna"] }), false);
+    assert.equal(warnings.at(-1), "Change the comment of Anna?");
+    assert.equal(vscode.window.warningOptions.at(-1).modal, true);
+
+    vscode.window.warningAnswer = "Delete";
+    const loaded = nextLoad();
+    assert.equal(await edit({ kind: "delete", target: { id: "1R" }, authors: ["Anna", "Bob", "Anna"] }), true);
+    assert.equal(warnings.at(-1), "Delete the comment and its 2 replies?");
+    assert.equal(vscode.window.warningOptions.at(-1).detail, "Written by Anna and Bob.");
+    const load = await loaded;
+    assert.ok(!has(load.data.subarray(original.length), "/Contents (Cite"), "the update has no copy of the comment");
+    vscode.window.warningAnswer = undefined;
+
+    // The own comments: no question.
+    const count = warnings.length;
+    assert.equal(await edit({ kind: "edit", target: { uid: noteUid }, text: "Mine.", authors: ["Dora"] }), true);
+    assert.equal(warnings.length, count);
+    assert.equal(changes.at(-1).label, "Change Comment");
+  });
+
+  await t.test("a request without the fields of its kind is refused", async () => {
+    const count = changes.length;
+    assert.equal(await edit({ kind: "note", pageIndex: 0, x: Number.NaN, y: 1, text: "x" }), false);
+    assert.equal(await edit({ kind: "markup", subtype: "Squiggly", pageIndex: 0, quadPoints: [0, 0, 1, 0, 0, 1, 1, 1], text: "" }), false);
+    assert.equal(await edit({ kind: "delete", target: {}, authors: [] }), false);
+    assert.equal(await edit({ kind: "rename" }), false);
+    assert.equal(changes.length, count);
+  });
+
+  await t.test("an edit of an annotation that the viewer showed in an older file is refused", async () => {
+    assert.equal(await edit({ kind: "reply", target: { id: "14R" }, text: "Late." }, 0), false);
+    assert.match(vscode.window.warnings.at(-1), /changed while you edited/);
+  });
+
+  await t.test("after a new build, the edits that are not saved apply to the new file", async () => {
+    await provider.saveCustomDocument(document);
+    const replied = nextLoad();
+    assert.equal(await edit({ kind: "reply", target: { id: "14R" }, text: "Not saved." }), true);
+    await replied;
+
+    const loaded = nextLoad();
+    writeFileSync(file, rebuilt);
+    watcher.change.fire(Uri.file(file));
+    const load = await loaded;
+    assert.equal(load.comments.base, 2);
+    assert.deepEqual(load.data.subarray(0, rebuilt.length), new Uint8Array(rebuilt));
+    assert.ok(has(load.data, "(Not saved.)"));
+    // The note of Carl is 15 0 R in the new build.
+    assert.ok(has(load.data, "/IRT 15 0 R"), "the reply finds its comment by its key");
+    assert.ok(!has(load.data, "(Mine.)"), "the saved edits were in the old file");
+  });
+
+  await t.test("a backup keeps the edits that are not saved", async () => {
+    const destination = Uri.file(join(folder, "backup"));
+    const backup = await provider.backupCustomDocument(document, { destination });
+    const restored = await provider.openCustomDocument(Uri.file(file), { backupId: backup.id });
+    const restoredPanel = createPanel();
+    disposables.push(restoredPanel, restored);
+    provider.resolveCustomEditor(restored, restoredPanel);
+    restoredPanel.receive({ type: "ready" });
+    await waitFor(() => loadsOf(restoredPanel).length === 1, 1000, "the load of the restored editor");
+    assert.ok(has(loadsOf(restoredPanel)[0].data, "(Not saved.)"));
+    backup.delete();
+    await waitFor(() => !statSyncSafe(destination.fsPath), 1000, "the backup is deleted");
+  });
+
+  await t.test("revert drops the edits that are not saved", async () => {
+    const loaded = nextLoad();
+    await provider.revertCustomDocument(document);
+    assert.deepEqual(Buffer.from((await loaded).data), rebuilt);
+  });
+
+  await t.test("edits that do not fit a new build are dropped with a message", async () => {
+    const replied = nextLoad();
+    assert.equal(await edit({ kind: "reply", target: { id: "15R" }, text: "Gone soon." }), true);
+    await replied;
+    const loaded = nextLoad();
+    writeFileSync(file, pdfA);
+    watcher.change.fire(Uri.file(file));
+    assert.deepEqual(Buffer.from((await loaded).data), pdfA);
+    assert.match(vscode.window.warnings.at(-1), /cannot apply 1 change of the comments to the current comments\.pdf/);
+  });
+
+  await t.test("an encrypted file takes no comments", async () => {
+    const loaded = nextLoad();
+    writeFileSync(file, readFileSync(join(fixtures, "encrypted.pdf")));
+    watcher.change.fire(Uri.file(file));
+    assert.match((await loaded).comments.readOnly, /encrypted/);
+    assert.equal(await edit({ kind: "note", pageIndex: 0, x: 1, y: 1, text: "x" }), false);
+  });
+});
+
+test("comment edits: revert, backup and reads around a save", async (t) => {
+  const { PdfEditorProvider, PrintServer } = await loadModule();
+  const fixtures = join(root, "test", "fixtures");
+  const original = readFileSync(join(fixtures, "comments.pdf"));
+  const folder = mkdtempSync(join(tmpdir(), "pdf-live-test-"));
+  const file = join(folder, "comments.pdf");
+  writeFileSync(file, original);
+  const printServer = new PrintServer(join(root, "dist", "webview"));
+  const provider = new PdfEditorProvider(Uri.file(root), printServer);
+  const changes = [];
+  provider.onDidChangeCustomDocument((event) => changes.push(event));
+  const document = provider.openCustomDocument(Uri.file(file));
+  const watcher = watchers.at(-1);
+  const panel = createPanel();
+  provider.resolveCustomEditor(document, panel);
+  const disposables = [panel, document];
+  t.after(() => {
+    for (const d of disposables) {
+      d.dispose();
+    }
+    printServer.dispose();
+    vscode.window.warningAnswer = undefined;
+    delete settings.values["pdfLive.comments.author"];
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const loadsOf = (p) => p.webview.posted.filter((m) => m.type === "load");
+  const lastLoad = () => loadsOf(panel).at(-1);
+  const nextLoad = async (p = panel) => {
+    const count = loadsOf(p).length;
+    await waitFor(() => loadsOf(p).length > count, 2000, "a load");
+    return loadsOf(p).at(-1);
+  };
+  const count = (data, text) => Buffer.from(data).toString("latin1").split(text).length - 1;
+  let requestId = 0;
+  const edit = async (request, base = lastLoad().comments.base) => {
+    const id = ++requestId;
+    panel.receive({ type: "editComment", requestId: id, base, edit: request });
+    const result = await waitFor(
+      () => panel.webview.posted.find((m) => m.type === "editResult" && m.requestId === id),
+      2000,
+      "the result of the edit",
+    );
+    return result.uid;
+  };
+  /** Adds a note and waits for the load that shows it. */
+  const addNote = async (text) => {
+    const loaded = nextLoad();
+    const uid = await edit({ kind: "note", pageIndex: 0, x: 100, y: 600, text });
+    assert.ok(uid, `the note "${text}"`);
+    await loaded;
+    return { uid, change: changes.at(-1) };
+  };
+  /** Opens the backup in a new editor and returns its first load. */
+  const restore = async () => {
+    const destination = Uri.file(join(folder, `backup-${requestId}`));
+    const backup = await provider.backupCustomDocument(document, { destination });
+    const restored = await provider.openCustomDocument(Uri.file(file), { backupId: backup.id });
+    const restoredPanel = createPanel({ viewColumn: 2, active: false });
+    disposables.push(restoredPanel, restored);
+    provider.resolveCustomEditor(restored, restoredPanel);
+    restoredPanel.receive({ type: "ready" });
+    await waitFor(() => loadsOf(restoredPanel).length === 1, 1000, "the load of the restored editor");
+    return loadsOf(restoredPanel)[0];
+  };
+
+  panel.receive({ type: "ready" });
+  await waitFor(() => loadsOf(panel).length === 1, 1000, "the initial load");
+
+  await t.test("without a name in the settings, a comment without an author is not the own one", async () => {
+    assert.equal(await edit({ kind: "edit", target: { id: "14R" }, text: "x", authors: [""] }), null);
+    assert.equal(vscode.window.warnings.at(-1), "Change the comment of an unknown author?");
+    settings.values["pdfLive.comments.author"] = { globalValue: "Dora" };
+  });
+
+  let saved;
+  await t.test("revert goes back to the last save, and Undo and Redo work after it", async () => {
+    saved = await addNote("Saved note.");
+    await provider.saveCustomDocument(document);
+    const disk = readFileSync(file);
+    await addNote("Not saved.");
+    const base = lastLoad().comments.base;
+    let loaded = nextLoad();
+    await provider.revertCustomDocument(document);
+    let load = await loaded;
+    assert.deepEqual(Buffer.from(load.data), disk);
+    assert.equal(load.comments.base, base, "the file did not change: the base stays");
+    // VS Code keeps the Undo steps up to the save.
+    loaded = nextLoad();
+    saved.change.undo();
+    assert.deepEqual(Buffer.from((await loaded).data), original);
+    loaded = nextLoad();
+    saved.change.redo();
+    load = await loaded;
+    assert.deepEqual(Buffer.from(load.data), disk);
+    assert.equal(count(load.data, "(Saved note.)"), 1, "no second copy");
+  });
+
+  await t.test("an edit of a comment that is not there any more is refused", async () => {
+    const gone = await addNote("Undone.");
+    const loaded = nextLoad();
+    gone.change.undo();
+    await loaded;
+    const steps = changes.length;
+    assert.equal(await edit({ kind: "delete", target: { uid: gone.uid }, authors: ["Dora"] }), null);
+    assert.equal(vscode.window.warnings.at(-1), "The comment is not in the PDF any more.");
+    assert.equal(await edit({ kind: "reply", target: { id: "999R" }, text: "x" }), null);
+    assert.equal(changes.length, steps, "no Undo step");
+  });
+
+  await t.test("a backup keeps the saved edits: a restored editor can change and undo them", async () => {
+    // An edit of the saved note names it by its uid.
+    const loaded = nextLoad();
+    assert.ok(await edit({ kind: "edit", target: { uid: saved.uid }, text: "Changed after the save.", authors: ["Dora"] }));
+    const changed = await loaded;
+    assert.deepEqual(Buffer.from((await restore()).data), Buffer.from(changed.data));
+
+    // Undo of the edit and of the saved note.
+    let undone = nextLoad();
+    changes.at(-1).undo();
+    await undone;
+    undone = nextLoad();
+    saved.change.undo();
+    assert.deepEqual(Buffer.from((await undone).data), original);
+    assert.deepEqual(Buffer.from((await restore()).data), original, "the saved note stays removed");
+    const redone = nextLoad();
+    saved.change.redo();
+    await redone;
+  });
+
+  await t.test("a read that overlaps a save is not a change on disk", async () => {
+    await addNote("Saved with the second save.");
+    const before = readFileSync(file);
+    const base = lastLoad().comments.base;
+    const start = document.readStarted();
+    await provider.saveCustomDocument(document);
+    // The read got the file from before the write.
+    const content = document.contentFor(new Uint8Array(before), start);
+    assert.equal(content.base, base);
+    assert.deepEqual(Buffer.from(content.bytes), readFileSync(file));
+  });
+
+  await t.test("the file from before the save, written back, is a change on disk", async () => {
+    const base = lastLoad().comments.base;
+    const loaded = nextLoad();
+    writeFileSync(file, original);
+    watcher.change.fire(Uri.file(file));
+    const load = await loaded;
+    assert.deepEqual(Buffer.from(load.data), original, "the saved notes are not in the file any more");
+    assert.equal(load.comments.base, base + 1);
+  });
+
+  await t.test("a file that cannot be read keeps the edits that are not saved", async () => {
+    await addNote("Kept.");
+    // The offset after startxref is not a number. The file still ends with %%EOF.
+    const damaged = Buffer.from(original);
+    const offset = original.lastIndexOf("startxref") + 10;
+    damaged.fill("x", offset, original.indexOf("\n", offset));
+    let loaded = nextLoad();
+    writeFileSync(file, damaged);
+    watcher.change.fire(Uri.file(file));
+    let load = await loaded;
+    assert.match(load.comments.readOnly, /cannot be read/);
+    assert.deepEqual(Buffer.from(load.data), damaged);
+    assert.match(vscode.window.warnings.at(-1), /cannot show 1 change of the comments that you did not save .* keeps them/);
+    await assert.rejects(provider.saveCustomDocument(document), /cannot write the comments into comments\.pdf/);
+    assert.deepEqual(readFileSync(file), damaged, "the save did not write");
+
+    loaded = nextLoad();
+    writeFileSync(file, original);
+    watcher.change.fire(Uri.file(file));
+    load = await loaded;
+    assert.equal(load.comments.readOnly, null);
+    assert.equal(count(load.data, "(Kept.)"), 1, "the edit is back on the next readable file");
+  });
+});
+
+test("comment edits: saves, held edits, Revert, backups and changes on disk", async (t) => {
+  const { PdfEditorProvider, PrintServer } = await loadModule();
+  const fixtures = join(root, "test", "fixtures");
+  const original = readFileSync(join(fixtures, "comments.pdf"));
+  const folder = mkdtempSync(join(tmpdir(), "pdf-live-test-"));
+  const file = join(folder, "comments.pdf");
+  writeFileSync(file, original);
+  settings.values["pdfLive.comments.author"] = { globalValue: "Dora" };
+  const fs = vscode.workspace.fs;
+  const printServer = new PrintServer(join(root, "dist", "webview"));
+  const provider = new PdfEditorProvider(Uri.file(root), printServer);
+  const changes = [];
+  provider.onDidChangeCustomDocument((event) => changes.push(event));
+  const document = provider.openCustomDocument(Uri.file(file));
+  const watcher = watchers.at(-1);
+  const panel = createPanel();
+  provider.resolveCustomEditor(document, panel);
+  const disposables = [panel, document];
+  t.after(() => {
+    fs.writeGate = undefined;
+    for (const d of disposables) {
+      d.dispose();
+    }
+    printServer.dispose();
+    delete settings.values["pdfLive.comments.author"];
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const loadsOf = (p) => p.webview.posted.filter((m) => m.type === "load");
+  const lastLoad = () => loadsOf(panel).at(-1);
+  const nextLoad = async (p = panel) => {
+    const count = loadsOf(p).length;
+    await waitFor(() => loadsOf(p).length > count, 2000, "a load");
+    return loadsOf(p).at(-1);
+  };
+  const count = (data, text) => Buffer.from(data).toString("latin1").split(text).length - 1;
+  let requestId = 0;
+  /** Sends an edit as the webview does. Returns its uid, or null. */
+  const edit = async (request, base = lastLoad().comments.base) => {
+    const id = ++requestId;
+    panel.receive({ type: "editComment", requestId: id, base, edit: request });
+    const result = await waitFor(
+      () => panel.webview.posted.find((m) => m.type === "editResult" && m.requestId === id),
+      2000,
+      "the result of the edit",
+    );
+    return result.uid;
+  };
+  /** Makes an edit and waits for the load that shows it. */
+  const editAndLoad = async (request) => {
+    const loaded = nextLoad();
+    const uid = await edit(request);
+    assert.ok(uid, `the edit ${JSON.stringify(request)}`);
+    return { uid, change: changes.at(-1), load: await loaded };
+  };
+  const addNote = (text) => editAndLoad({ kind: "note", pageIndex: 0, x: 100, y: 600, text });
+  const save = () => provider.saveCustomDocument(document);
+  /** Holds the writes until the returned function is called, at the latest after the subtest. */
+  let openWrites = () => undefined;
+  const holdWrites = () => {
+    let open;
+    fs.writeGate = new Promise((resolve) => (open = resolve));
+    openWrites = () => {
+      fs.writeGate = undefined;
+      open();
+    };
+    return openWrites;
+  };
+  // A failed subtest does not hold the saves of the next ones.
+  t.afterEach(() => openWrites());
+  const writeStarted = () => waitFor(() => fs.writing === 1, 1000, "the write");
+  let backups = 0;
+  /** A new document from a backup of `doc`, without an editor: it does not read the file. */
+  const restoreFrom = async (doc) => {
+    const destination = Uri.file(join(folder, `backup-${++backups}`));
+    await provider.backupCustomDocument(doc, { destination });
+    return openBackup(destination);
+  };
+  const openBackup = async (destination) => {
+    const restored = await provider.openCustomDocument(Uri.file(file), { backupId: destination.toString() });
+    disposables.push(restored);
+    return restored;
+  };
+  /** Shows a document in a new editor and returns the editor and its first load. */
+  const show = async (doc) => {
+    const p = createPanel({ viewColumn: 2, active: false });
+    disposables.push(p);
+    provider.resolveCustomEditor(doc, p);
+    p.receive({ type: "ready" });
+    await waitFor(() => loadsOf(p).length === 1, 1000, "the load of the editor");
+    return { panel: p, load: loadsOf(p)[0] };
+  };
+
+  panel.receive({ type: "ready" });
+  await waitFor(() => loadsOf(panel).length === 1, 1000, "the initial load");
+
+  await t.test("a comment made during a save waits until VS Code has the answer to the save", async () => {
+    await addNote("Saved.");
+    const open = holdWrites();
+    const saving = save();
+    await writeStarted();
+    const steps = changes.length;
+    const loaded = nextLoad();
+    const made = edit({ kind: "note", pageIndex: 0, x: 100, y: 500, text: "Made during the save." });
+    await sleep(50);
+    assert.equal(changes.length, steps, "no edit event during the save");
+    open();
+    await saving;
+    assert.equal(changes.length, steps, "no edit event before VS Code has the answer");
+    const disk = readFileSync(file);
+    assert.deepEqual([count(disk, "(Saved.)"), count(disk, "(Made during the save.)")], [1, 0]);
+    assert.ok(await made);
+    assert.equal(changes.length, steps + 1);
+    assert.equal(count((await loaded).data, "(Made during the save.)"), 1);
+    await save();
+    assert.equal(count(readFileSync(file), "(Made during the save.)"), 1, "the next save writes it");
+  });
+
+  await t.test("Undo during a save writes the file again", async () => {
+    const { change } = await addNote("Undone during the save.");
+    const writes = fs.writeCount;
+    const open = holdWrites();
+    const saving = save();
+    await writeStarted();
+    const loaded = nextLoad();
+    change.undo();
+    const load = await loaded;
+    open();
+    await saving;
+    assert.equal(fs.writeCount - writes, 2);
+    assert.equal(count(readFileSync(file), "(Undone during the save.)"), 0);
+    assert.deepEqual(readFileSync(file), Buffer.from(load.data), "the file is what the editor shows");
+  });
+
+  await t.test("two saves do not write at the same time", async () => {
+    await addNote("Two saves.");
+    fs.maxWriting = 0;
+    const writes = fs.writeCount;
+    const open = holdWrites();
+    const saves = [save(), save()];
+    await writeStarted();
+    await sleep(50);
+    open();
+    await Promise.all(saves);
+    assert.equal(fs.maxWriting, 1);
+    assert.equal(fs.writeCount - writes, 1, "the second save finds the file as written");
+    assert.equal(count(readFileSync(file), "(Two saves.)"), 1);
+  });
+
+  await t.test("Revert brings back a saved comment that Undo removed, and the next save keeps it", async () => {
+    const saved = await addNote("Saved, undone, reverted.");
+    await save();
+    const disk = readFileSync(file);
+    let loaded = nextLoad();
+    saved.change.undo();
+    assert.equal(count((await loaded).data, "(Saved, undone, reverted.)"), 0);
+    loaded = nextLoad();
+    await provider.revertCustomDocument(document);
+    assert.deepEqual(Buffer.from((await loaded).data), disk);
+    await save();
+    assert.deepEqual(readFileSync(file), disk);
+    // VS Code is at the save after Revert: Undo removes the comment again.
+    loaded = nextLoad();
+    saved.change.undo();
+    assert.equal(count((await loaded).data, "(Saved, undone, reverted.)"), 0);
+    loaded = nextLoad();
+    saved.change.redo();
+    await loaded;
+  });
+
+  await t.test("a backup of a restored editor that has not read the file keeps the saved comments once", async () => {
+    await addNote("Not saved.");
+    const second = await restoreFrom(await restoreFrom(document));
+    const { panel: secondPanel, load } = await show(second);
+    assert.deepEqual(Buffer.from(load.data), Buffer.from(lastLoad().data));
+    assert.equal(count(load.data, "(Saved.)"), 1);
+    assert.equal(count(load.data, "(Not saved.)"), 1);
+    const loaded = nextLoad(secondPanel);
+    await provider.revertCustomDocument(second);
+    assert.deepEqual(Buffer.from((await loaded).data), readFileSync(file), "Revert shows the file");
+  });
+
+  await t.test("backups of older versions, and edits in a backup that are not valid", async () => {
+    const destination = Uri.file(join(folder, "backup-current"));
+    await provider.backupCustomDocument(document, { destination });
+    const current = JSON.parse(readFileSync(destination.fsPath, "utf8"));
+    assert.equal(current.version, 3);
+    const savedUids = current.saved.edits.map((e) => e.uid);
+    const variants = {
+      // Version 2: the uids of the saved edits.
+      v2: { version: 2, edits: current.edits, saved: { uids: savedUids, written: current.saved.written, base: current.saved.base } },
+      // Version 1: only the edits that are not saved.
+      v1: { version: 1, edits: current.edits.filter((e) => !savedUids.includes(e.uid)) },
+      invalid: { ...current, edits: [...current.edits, { kind: "note", uid: "bad" }, { kind: "delete", uid: "x", target: 5 }] },
+    };
+    for (const [name, backup] of Object.entries(variants)) {
+      const path = Uri.file(join(folder, `backup-${name}`));
+      writeFileSync(path.fsPath, JSON.stringify(backup));
+      const warnings = vscode.window.warnings.length;
+      const { load } = await show(await openBackup(path));
+      if (name === "v1") {
+        // Without the saved state, the file on disk is the base.
+        const disk = readFileSync(file);
+        assert.deepEqual(Buffer.from(load.data.subarray(0, disk.length)), disk);
+        assert.deepEqual([count(load.data, "(Saved.)"), count(load.data, "(Not saved.)")], [1, 1]);
+      } else {
+        assert.deepEqual(Buffer.from(load.data), Buffer.from(lastLoad().data), name);
+      }
+      const messages = vscode.window.warnings.slice(warnings);
+      if (name === "invalid") {
+        assert.deepEqual(messages, ["PDF Live left out 2 changes of the comments of comments.pdf from the backup: they are not valid."]);
+      } else {
+        assert.deepEqual(messages, [], name);
+      }
+    }
+  });
+
+  await t.test("replies that are not saved keep their comments after a change on disk", async () => {
+    await save();
+    const note = await addNote("Saved note with a reply.");
+    // The comment 14 0 R of the file, with a new text.
+    await editAndLoad({ kind: "edit", target: { id: "14R" }, text: "Saved change.", authors: ["Dora"] });
+    await save();
+    await editAndLoad({ kind: "reply", target: { uid: note.uid }, text: "Reply to the saved note." });
+    const reply = await editAndLoad({ kind: "reply", target: { id: "14R" }, text: "Reply to the changed comment." });
+
+    // Another program adds to the file; the saved comments stay in it.
+    const base = lastLoad().comments.base;
+    const warnings = vscode.window.warnings.length;
+    let loaded = nextLoad();
+    writeFileSync(file, Buffer.concat([readFileSync(file), Buffer.from("% Another program.\n%%EOF\n")]));
+    watcher.change.fire(Uri.file(file));
+    let load = await loaded;
+    assert.equal(load.comments.base, base + 1);
+    assert.deepEqual(vscode.window.warnings.slice(warnings), [], "no edit is dropped");
+    assert.equal(count(load.data, "(Reply to the saved note.)"), 1, "found by the name of the saved note");
+    assert.equal(count(load.data, "(Reply to the changed comment.)"), 1, "found by the key of the comment as saved");
+
+    // Undo and Redo hold the edit: Redo applies it to the new file too.
+    loaded = nextLoad();
+    reply.change.undo();
+    assert.equal(count((await loaded).data, "(Reply to the changed comment.)"), 0);
+    loaded = nextLoad();
+    reply.change.redo();
+    load = await loaded;
+    assert.equal(count(load.data, "(Reply to the changed comment.)"), 1);
+    assert.deepEqual(vscode.window.warnings.slice(warnings), []);
+  });
+
+  await t.test("a comment that the file cannot take is refused, without an Undo step", async () => {
+    const steps = changes.length;
+    assert.equal(await edit({ kind: "note", pageIndex: 99, x: 1, y: 1, text: "Not on a page." }), null);
+    assert.equal(vscode.window.warnings.at(-1), "PDF Live cannot make this change of the comments: The page is not in the file.");
+    assert.equal(changes.length, steps);
+  });
+
+  await t.test("Save As writes the comments that are not saved, and refuses a file that cannot be read", async () => {
+    const copy = join(folder, "copy.pdf");
+    await provider.saveCustomDocumentAs(document, Uri.file(copy));
+    assert.deepEqual(readFileSync(copy), Buffer.from(lastLoad().data));
+
+    await addNote("Kept for the next file.");
+    const damaged = Buffer.from(original);
+    const offset = original.lastIndexOf("startxref") + 10;
+    damaged.fill("x", offset, original.indexOf("\n", offset));
+    const loaded = nextLoad();
+    writeFileSync(file, damaged);
+    watcher.change.fire(Uri.file(file));
+    assert.match((await loaded).comments.readOnly, /cannot be read/);
+    const second = join(folder, "second.pdf");
+    await assert.rejects(provider.saveCustomDocumentAs(document, Uri.file(second)), /cannot write the comments into comments\.pdf/);
+    assert.equal(statSyncSafe(second), undefined, "nothing is written");
+  });
+});
+
+test("comment edits: the keys of comments after changes on disk", async (t) => {
+  const { PdfEditorProvider, PrintServer, annotationKeys } = await loadModule();
+  const fixtures = join(root, "test", "fixtures");
+  const original = readFileSync(join(fixtures, "comments.pdf"));
+  // Carl's note is 14 0 R in comments.pdf and 15 0 R here; 14 0 R is a strikeout of Anna.
+  const rebuilt = readFileSync(join(fixtures, "comments-classic.pdf"));
+  const folder = mkdtempSync(join(tmpdir(), "pdf-live-test-"));
+  const file = join(folder, "comments.pdf");
+  writeFileSync(file, original);
+  settings.values["pdfLive.comments.author"] = { globalValue: "Dora" };
+  const printServer = new PrintServer(join(root, "dist", "webview"));
+  const provider = new PdfEditorProvider(Uri.file(root), printServer);
+  const changes = [];
+  provider.onDidChangeCustomDocument((event) => changes.push(event));
+  const document = provider.openCustomDocument(Uri.file(file));
+  const watcher = watchers.at(-1);
+  const panel = createPanel();
+  provider.resolveCustomEditor(document, panel);
+  const disposables = [panel, document];
+  t.after(() => {
+    for (const d of disposables) {
+      d.dispose();
+    }
+    printServer.dispose();
+    vscode.window.warningAnswer = undefined;
+    delete settings.values["pdfLive.comments.author"];
+    rmSync(folder, { recursive: true, force: true });
+  });
+  const loadsOf = (p) => p.webview.posted.filter((m) => m.type === "load");
+  const lastLoad = () => loadsOf(panel).at(-1);
+  const nextLoad = async (p = panel) => {
+    const count = loadsOf(p).length;
+    await waitFor(() => loadsOf(p).length > count, 2000, "a load");
+    return loadsOf(p).at(-1);
+  };
+  let requestId = 0;
+  const editAndLoad = async (request) => {
+    const loaded = nextLoad();
+    const id = ++requestId;
+    panel.receive({ type: "editComment", requestId: id, base: lastLoad().comments.base, edit: request });
+    const result = await waitFor(
+      () => panel.webview.posted.find((m) => m.type === "editResult" && m.requestId === id),
+      2000,
+      "the result of the edit",
+    );
+    assert.ok(result.uid, `the edit ${JSON.stringify(request)}`);
+    return { uid: result.uid, change: changes.at(-1), load: await loaded };
+  };
+  /** Changes the file as another program does: the saved comments stay in it. */
+  const changeOnDisk = async (data = Buffer.concat([readFileSync(file), Buffer.from("% Another program.\n%%EOF\n")])) => {
+    const loaded = nextLoad();
+    writeFileSync(file, data);
+    watcher.change.fire(Uri.file(file));
+    return loaded;
+  };
+  const keysOf = (load) => [...annotationKeys(load.data).values()];
+  const carl = (text) => JSON.stringify(["Text", "", "Carl", text]);
+  const strikeout = JSON.stringify(["StrikeOut", "", "Anna", ""]);
+  const replies = (load, text) => Buffer.from(load.data).toString("latin1").split(`(${text})`).length - 1;
+
+  panel.receive({ type: "ready" });
+  await waitFor(() => loadsOf(panel).length === 1, 1000, "the initial load");
+
+  await t.test("an edit keeps its comment after Undo and Redo across two new builds", async () => {
+    vscode.window.warningAnswer = "Change";
+    const edit = await editAndLoad({ kind: "edit", target: { id: "14R" }, text: "Changed by E.", authors: ["Carl"] });
+    vscode.window.warningAnswer = undefined;
+    assert.ok(keysOf(await changeOnDisk(rebuilt)).includes(carl("Changed by E.")), "found by its key in the new build");
+    let loaded = nextLoad();
+    edit.change.undo();
+    await loaded;
+    await editAndLoad({ kind: "note", pageIndex: 0, x: 100, y: 600, text: "Saved note." });
+    await provider.saveCustomDocument(document);
+    loaded = nextLoad();
+    edit.change.redo();
+    await loaded;
+    // The ID of the edit, 14 0 R, is the strikeout in this file.
+    const keys = keysOf(await changeOnDisk());
+    assert.ok(keys.includes(carl("Changed by E.")), "the edit changes the note of Carl");
+    assert.ok(keys.includes(strikeout), "and not the strikeout");
+  });
+
+  await t.test("a restored editor whose file changed since the save keeps a reply to a comment that the save changed", async () => {
+    await provider.saveCustomDocument(document);
+    // The base still has the note of Carl with its old text: the reply names that.
+    const reply = await editAndLoad({ kind: "reply", target: { id: "15R" }, text: "A reply to E." });
+    const destination = Uri.file(join(folder, "backup"));
+    await provider.backupCustomDocument(document, { destination });
+    const restored = await provider.openCustomDocument(Uri.file(file), { backupId: destination.toString() });
+    disposables.push(restored);
+    writeFileSync(file, Buffer.concat([readFileSync(file), Buffer.from("% Another program.\n%%EOF\n")]));
+    const restoredPanel = createPanel({ viewColumn: 2, active: false });
+    disposables.push(restoredPanel);
+    provider.resolveCustomEditor(restored, restoredPanel);
+    const warnings = vscode.window.warnings.length;
+    restoredPanel.receive({ type: "ready" });
+    await waitFor(() => loadsOf(restoredPanel).length === 1, 1000, "the load of the restored editor");
+    assert.equal(replies(loadsOf(restoredPanel)[0], "A reply to E."), 1);
+    assert.deepEqual(vscode.window.warnings.slice(warnings), []);
+
+    // In the first editor: Undo of the reply, the change on disk, and Redo.
+    let loaded = nextLoad();
+    reply.change.undo();
+    await loaded;
+    await changeOnDisk(readFileSync(file));
+    loaded = nextLoad();
+    reply.change.redo();
+    assert.equal(replies(await loaded, "A reply to E."), 1, "Redo of an edit that Undo removed before the change");
+    assert.deepEqual(vscode.window.warnings.slice(warnings), []);
+  });
+});
+
+function statSyncSafe(path) {
+  try {
+    return statSync(path);
+  } catch {
+    return undefined;
+  }
+}
 
 test("the browser saves the printed document with its file name", async (t) => {
   const { PrintServer, inlineDisposition } = await loadModule();

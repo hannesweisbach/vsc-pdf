@@ -89,6 +89,7 @@ ${options.headExtra ?? ""}</head>
   <button id="pr-zoom-in" class="pr-icon-button" title="Zoom In">${ICONS.plus}</button>
   <span class="pr-separator"></span>
   <button id="pr-print" class="pr-icon-button" title="Print in Browser" disabled>${ICONS.print}</button>
+  <button id="pr-add-note" class="pr-icon-button" title="Add Note" aria-pressed="false" disabled>${ICONS.addNote}</button>
   <span class="pr-spacer"></span>
   <div class="pr-find">
     <input id="pr-find" type="text" placeholder="Find" aria-label="Find in document" spellcheck="false" autocomplete="off">
@@ -134,6 +135,13 @@ ${options.headExtra ?? ""}</head>
   </div>
   <div id="pr-comments" role="listbox" aria-label="Comments"></div>
 </div>
+<!-- Over the selected text of a page: mark it, or add a comment to it. -->
+<div id="pr-markup-bar" role="toolbar" aria-label="Selected text" hidden>
+  <button class="pr-icon-button" data-markup="Highlight" title="Highlight">${ICONS.highlight}</button>
+  <button class="pr-icon-button" data-markup="Underline" title="Underline">${ICONS.underline}</button>
+  <button class="pr-icon-button" data-markup="StrikeOut" title="Strike Out">${ICONS.strikeOut}</button>
+  <button class="pr-icon-button" data-markup="Comment" title="Highlight and Comment">${ICONS.comment}</button>
+</div>
 <script nonce="${options.nonce}" type="module" src="${asset("main.js")}"></script>
 </body>
 </html>`;
@@ -162,4 +170,11 @@ const ICONS = {
   collapseAll: svg("M4 8.5l4-4 4 4M4 12.5l4-4 4 4"),
   expandAll: svg("M4 3.5l4 4 4-4M4 7.5l4 4 4-4"),
   print: svg("M4.5 5.5v-4h7v4M4.5 11.5h-3v-6h13v6h-3M4.5 9.5h7v5h-7z"),
+  // A speech bubble, with a plus for a new note.
+  addNote: svg("M2.5 3.5h11v8h-6l-3 2.5v-2.5h-2zM8 5.5v4M6 7.5h4"),
+  comment: svg("M2.5 3.5h11v8h-6l-3 2.5v-2.5h-2zM5 6.5h6M5 8.5h4"),
+  // A marker pen over a line.
+  highlight: svg("M9.5 2.5l4 4-5.5 5.5h-4v-4zM4 12l-1.5 1.5M2 14.5h12"),
+  underline: svg("M4.5 2.5v5a3.5 3.5 0 0 0 7 0v-5M3 14h10"),
+  strikeOut: svg("M11 4.5c-.5-1.2-1.6-2-3-2-1.7 0-3 1-3 2.4C5 8.5 11 7 11 10.6c0 1.6-1.4 2.9-3.2 2.9-1.5 0-2.8-.8-3.3-2.1M2.5 8h11"),
 };
