@@ -95,17 +95,24 @@ that you wrote with another program under the same name. Before PDF Live
 changes or deletes comments of other people, it asks you.
 
 As in a text file, the changes stay in the editor until you save them
-(Ctrl+S), and the tab shows that the file has unsaved changes. Ctrl+Z undoes
-a change, also after a save while the file is open. In a text field, Ctrl+Z
-undoes the typing. PDF Live adds the changes at the end of the PDF file (an
-incremental update) and keeps the rest of the file as it is. Other PDF
+(Ctrl+S, or auto save if it is on), and the tab shows that the file has
+unsaved changes. Ctrl+Z undoes a change, also after a save while the file is
+open. In a text field, Ctrl+Z undoes the typing. **File: Revert File** goes
+back to the last save. PDF Live adds the changes at the end of the PDF file
+(an incremental update) and keeps the rest of the file as it is. Other PDF
 programs, for example Acrobat, Okular and Firefox, show the comments.
+
+When you close VS Code with unsaved changes, VS Code keeps them, as for a
+text file, and shows them again when it starts. After the restart, Ctrl+Z
+cannot undo these changes: use **File: Revert File** to drop them.
 
 If the file changes on disk while you have unsaved changes, for example after
 a LaTeX build, PDF Live applies them to the new file. A change of a comment
-that is not in the new file is dropped, and a message tells you. Comments that
-you save into the output of a tool such as LaTeX are gone after the next
-build: the tool writes a new file.
+that is not in the new file is dropped, and a message tells you. While a
+build writes the file, PDF Live cannot read it: it keeps the changes for the
+next version, and a text field keeps what you typed until you can send it.
+Comments that you save into the output of a tool such as LaTeX are gone after
+the next build: the tool writes a new file.
 
 Encrypted PDF files (for example password-protected ones) cannot get
 comments.
@@ -221,6 +228,8 @@ Go Forward**, **PDF Live: Print in Browser**.
 - No thumbnails. The viewer cannot save form fields.
 - New comments are notes and marked text (highlight, underline, strikeout):
   no drawings, text boxes or stamps.
+- After a restart of VS Code, Ctrl+Z cannot undo the comment changes that
+  were not saved. **File: Revert File** drops them.
 - The marked area of a new highlight can be a little off the text: the text
   that you select is placed in a browser font, not in the font of the PDF.
 - Printing needs a web browser that can show PDF files.
